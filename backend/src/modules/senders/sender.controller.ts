@@ -3,6 +3,7 @@ import type { Request, Response } from 'express';
 import { getAuthenticatedTenantId } from '../../middleware/authorizeTenant';
 import { sendSuccess } from '../../utils/response';
 import {
+  createTenantDemoSender,
   createTenantSender,
   deleteOrDisconnectTenantSender,
   getTenantSenderById,
@@ -10,7 +11,7 @@ import {
   updateSenderActivationStatus,
   verifyExistingSenderConnection,
 } from './sender.service';
-import type { CreateSenderInput } from './sender.types';
+import type { CreateDemoSenderInput, CreateSenderInput } from './sender.types';
 
 export async function listSendersController(req: Request, res: Response): Promise<void> {
   const tenantId = getAuthenticatedTenantId(req);
@@ -23,6 +24,16 @@ export async function listSendersController(req: Request, res: Response): Promis
 export async function createSenderController(req: Request, res: Response): Promise<void> {
   const tenantId = getAuthenticatedTenantId(req);
   const sender = await createTenantSender(tenantId, req.body as CreateSenderInput);
+
+  sendSuccess(req, res, sender, 201);
+}
+
+export async function createDemoSenderController(req: Request, res: Response): Promise<void> {
+  const tenantId = getAuthenticatedTenantId(req);
+  const sender = await createTenantDemoSender(
+    tenantId,
+    req.body as CreateDemoSenderInput,
+  );
 
   sendSuccess(req, res, sender, 201);
 }

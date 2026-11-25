@@ -859,7 +859,7 @@ export async function processEmailDispatchJob(
 
   // 5. Capture SMTP message ID & Ethereal preview URL and persist SENT state
   const smtpMessageId = info.messageId;
-  const rawPreviewUrl = nodemailer.getTestMessageUrl(info);
+  const rawPreviewUrl = nodemailer.getTestMessageUrl({ ...info, pending: [] });
   const etherealPreviewUrl = typeof rawPreviewUrl === 'string' ? rawPreviewUrl : null;
   const sentAt = new Date();
 

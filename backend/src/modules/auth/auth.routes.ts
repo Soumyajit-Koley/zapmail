@@ -4,7 +4,10 @@ import { requireTenantAccess } from '../../middleware/authorizeTenant';
 import { requireCsrfProtection } from '../../middleware/csrfProtection';
 import { asyncHandler } from '../../utils/asyncHandler';
 import {
+  frontendLogoutSession,
   getCurrentSession,
+  getFrontendSession,
+  getGoogleAuthUrl,
   handleGoogleCallback,
   initiateGoogleAuth,
   logoutSession,
@@ -21,4 +24,17 @@ authRouter.post(
   requireTenantAccess,
   requireCsrfProtection,
   asyncHandler(logoutSession),
+);
+
+export const frontendAuthRouter = Router();
+
+frontendAuthRouter.get('/google/url', asyncHandler(getGoogleAuthUrl));
+frontendAuthRouter.get('/google/callback', asyncHandler(handleGoogleCallback));
+frontendAuthRouter.get('/me', requireAuth, requireTenantAccess, asyncHandler(getFrontendSession));
+frontendAuthRouter.post(
+  '/logout',
+  requireAuth,
+  requireTenantAccess,
+  requireCsrfProtection,
+  asyncHandler(frontendLogoutSession),
 );

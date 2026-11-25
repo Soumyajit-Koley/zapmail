@@ -4,6 +4,7 @@ import { sha256Hex } from '../src/utils/crypto';
 
 const mockResolveSessionContext = vi.fn();
 const mockRevokeSession = vi.fn();
+const mockCreateGoogleAuthorizationRequest = vi.fn();
 
 vi.mock('../src/modules/auth/session.service', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/modules/auth/session.service')>();
@@ -11,6 +12,15 @@ vi.mock('../src/modules/auth/session.service', async (importOriginal) => {
     ...actual,
     resolveSessionContext: (...args: unknown[]) => mockResolveSessionContext(...args),
     revokeSession: (...args: unknown[]) => mockRevokeSession(...args),
+  };
+});
+
+vi.mock('../src/modules/auth/googleOAuth.service', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/modules/auth/googleOAuth.service')>();
+  return {
+    ...actual,
+    createGoogleAuthorizationRequest: (...args: unknown[]) =>
+      mockCreateGoogleAuthorizationRequest(...args),
   };
 });
 
@@ -60,6 +70,38 @@ describe('Google OAuth & Tenant Authorization Security', () => {
     expect(res.status).toBe(200);
     expect(res.body.data.user.email).toBe('alice@example.com');
     expect(res.body.data.tenant.id).toBe(validAuthContext.tenant.id);
+  });
+
+  it('GET /api/auth/google/url returns the OAuth URL and scopes its binding cookie to the callback', async () => {
+    mockCreateGoogleAuthorizationRequest.mockResolvedValueOnce({
+      authorizationUrl: 'https://accounts.google.com/o/oauth2/v2/auth?state=test',
+      txBindingToken: 'transaction-binding-token',
+      ttlSeconds: 600,
+    });
+
+    const res = await request(app).get('/api/auth/google/url?returnTo=%2Fdashboard');
+
+    expect(res.status).toBe(200);
+    expect(res.body.data.authorizationUrl).toContain('https://accounts.google.com/');
+    expect(res.headers['set-cookie'][0]).toContain(
+      'Path=/api/v1/auth/google/callback',
+    );
+    expect(mockCreateGoogleAuthorizationRequest).toHaveBeenCalledWith('/dashboard');
+  });
+
+  it('GET /api/auth/me returns a frontend-compatible user and CSRF token', async () => {
+    mockResolveSessionContext.mockResolvedValueOnce(validAuthContext);
+
+    const res = await request(app)
+      .get('/api/auth/me')
+      .set('Cookie', [
+        'zapmail_session=valid-opaque-session-token',
+        `zapmail_csrf=${rawCsrf}`,
+      ]);
+
+    expect(res.status).toBe(200);
+    expect(res.body.data.user).toEqual(validAuthContext.user);
+    expect(res.body.data.csrfToken).toBe(rawCsrf);
   });
 
   it('rejects client-supplied tenantId spoofing in query with 403', async () => {

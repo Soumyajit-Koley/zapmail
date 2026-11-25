@@ -1,9 +1,11 @@
 import { useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { AlertCircle, CheckCircle2, X } from 'lucide-react';
+import { useAuth } from '@/hooks/useAuth';
 import {
   AttachmentList,
   AttachmentUploader,
+  AddSenderDialog,
   ComposeHeader,
   RateLimitControls,
   RecipientInput,
@@ -25,13 +27,17 @@ export function ComposeEmailPage({
   isPreviewMode = false,
 }: ComposeEmailPageProps) {
   const navigate = useNavigate();
+  const { user } = useAuth();
   const attachmentUploaderRef = useRef<AttachmentUploaderHandle>(null);
   const [isSchedulePopoverOpen, setIsSchedulePopoverOpen] = useState(false);
+  const [isAddSenderOpen, setIsAddSenderOpen] = useState(false);
 
   const {
     senders,
     selectedSenderId,
     isLoadingSenders,
+    addSender,
+    addDemoSender,
     recipients,
     subject,
     delayBetweenEmails,
@@ -72,6 +78,20 @@ export function ComposeEmailPage({
     if (ok) {
       navigate(fallbackBackPath, { replace: true });
     }
+  };
+
+  const handleAddSender = async (
+    input: Parameters<typeof addSender>[0]
+  ): Promise<void> => {
+    await addSender(input);
+    setIsAddSenderOpen(false);
+  };
+
+  const handleCreateDemoSender = async (
+    input: Parameters<typeof addDemoSender>[0]
+  ): Promise<void> => {
+    await addDemoSender(input);
+    setIsAddSenderOpen(false);
   };
 
   return (
@@ -165,11 +185,15 @@ export function ComposeEmailPage({
         {/* From Sender Row */}
         <SenderSelector
           senders={senders}
+          signedInEmail={isPreviewMode ? undefined : user?.email}
           selectedSenderId={selectedSenderId}
           isLoading={isLoadingSenders}
           error={formErrors.senderId}
           disabled={isSubmitting}
           onSelect={setSelectedSenderId}
+          onAddSender={
+            isPreviewMode ? undefined : () => setIsAddSenderOpen(true)
+          }
         />
 
         {/* To Recipients Row + Upload List */}
@@ -231,6 +255,19 @@ export function ComposeEmailPage({
           disabled={isSubmitting}
         />
       </main>
+
+      <AddSenderDialog
+        isOpen={isAddSenderOpen}
+        email={isPreviewMode ? undefined : user?.email}
+        displayName={isPreviewMode ? undefined : user?.name}
+        onClose={() => setIsAddSenderOpen(false)}
+        onSubmit={handleAddSender}
+        onCreateDemo={
+          import.meta.env.DEV && !isPreviewMode
+            ? handleCreateDemoSender
+            : undefined
+        }
+      />
     </div>
   );
 }

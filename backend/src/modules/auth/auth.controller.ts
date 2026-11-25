@@ -15,17 +15,37 @@ import {
   setAuthCookies,
 } from './session.service';
 
+function getOAuthCallbackPath(): string {
+  return new URL(env.GOOGLE_CALLBACK_URL).pathname;
+}
+
+function setOAuthTransactionCookie(
+  res: Response,
+  txBindingToken: string,
+  ttlSeconds: number,
+): void {
+  res.cookie(env.OAUTH_TX_COOKIE_NAME, txBindingToken, {
+    ...buildSessionCookieOptions(ttlSeconds * 1000),
+    path: getOAuthCallbackPath(),
+  });
+}
+
 export async function initiateGoogleAuth(req: Request, res: Response): Promise<void> {
   const returnTo = typeof req.query.returnTo === 'string' ? req.query.returnTo : undefined;
   const { authorizationUrl, txBindingToken, ttlSeconds } =
     await createGoogleAuthorizationRequest(returnTo);
 
-  res.cookie(env.OAUTH_TX_COOKIE_NAME, txBindingToken, {
-    ...buildSessionCookieOptions(ttlSeconds * 1000),
-    path: '/api/v1/auth/google/callback',
-  });
-
+  setOAuthTransactionCookie(res, txBindingToken, ttlSeconds);
   res.redirect(302, authorizationUrl);
+}
+
+export async function getGoogleAuthUrl(req: Request, res: Response): Promise<void> {
+  const returnTo = typeof req.query.returnTo === 'string' ? req.query.returnTo : undefined;
+  const { authorizationUrl, txBindingToken, ttlSeconds } =
+    await createGoogleAuthorizationRequest(returnTo);
+
+  setOAuthTransactionCookie(res, txBindingToken, ttlSeconds);
+  sendSuccess(req, res, { authorizationUrl });
 }
 
 export async function handleGoogleCallback(req: Request, res: Response): Promise<void> {
@@ -36,7 +56,7 @@ export async function handleGoogleCallback(req: Request, res: Response): Promise
 
   res.clearCookie(env.OAUTH_TX_COOKIE_NAME, {
     ...buildSessionCookieOptions(),
-    path: '/api/v1/auth/google/callback',
+    path: getOAuthCallbackPath(),
   });
 
   if (oauthError) {
@@ -89,6 +109,22 @@ export async function getCurrentSession(req: Request, res: Response): Promise<vo
   });
 }
 
+export async function getFrontendSession(req: Request, res: Response): Promise<void> {
+  if (!req.auth) {
+    throw ApiError.unauthorized('Authentication required');
+  }
+
+  const csrfToken = req.cookies?.[env.CSRF_COOKIE_NAME] as string | undefined;
+  if (!csrfToken) {
+    throw ApiError.unauthorized('Session CSRF token is missing');
+  }
+
+  sendSuccess(req, res, {
+    user: req.auth.user,
+    csrfToken,
+  });
+}
+
 export async function logoutSession(req: Request, res: Response): Promise<void> {
   if (!req.auth) {
     throw ApiError.unauthorized('Authentication required');
@@ -108,4 +144,8 @@ export async function logoutSession(req: Request, res: Response): Promise<void> 
   );
 
   sendSuccess(req, res, { loggedOut: true });
+}
+
+export async function frontendLogoutSession(req: Request, res: Response): Promise<void> {
+  await logoutSession(req, res);
 }

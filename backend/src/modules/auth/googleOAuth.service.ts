@@ -29,11 +29,26 @@ function timingSafeCompareStrings(a: string, b: string): boolean {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
-export function sanitizeReturnTo(rawReturnTo?: string): string {
-  if (!rawReturnTo || !rawReturnTo.startsWith('/') || rawReturnTo.startsWith('//')) {
-    return '/';
+export function sanitizeReturnTo(rawReturnTo?: string, fallback = '/dashboard'): string {
+  if (
+    !rawReturnTo ||
+    !rawReturnTo.startsWith('/') ||
+    rawReturnTo.startsWith('//') ||
+    rawReturnTo.includes('\\')
+  ) {
+    return fallback;
   }
-  return rawReturnTo;
+
+  try {
+    const frontendOrigin = new URL(env.FRONTEND_URL).origin;
+    const resolved = new URL(rawReturnTo, frontendOrigin);
+    if (resolved.origin !== frontendOrigin) {
+      return fallback;
+    }
+    return `${resolved.pathname}${resolved.search}${resolved.hash}`;
+  } catch {
+    return fallback;
+  }
 }
 
 export async function createGoogleAuthorizationRequest(rawReturnTo?: string): Promise<{
@@ -54,6 +69,10 @@ export async function createGoogleAuthorizationRequest(rawReturnTo?: string): Pr
     returnTo: sanitizeReturnTo(rawReturnTo),
     createdAt: Date.now(),
   };
+
+  if (redisClient.status === 'wait') {
+    await redisClient.connect();
+  }
 
   await redisClient.set(
     stateRedisKey(state),

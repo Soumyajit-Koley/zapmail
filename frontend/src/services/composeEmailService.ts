@@ -2,27 +2,35 @@ import type {
   ComposeEmailService,
   ComposeServiceErrorCode,
   ComposeSubmissionResponse,
+  CreateDemoSenderInput,
+  CreateEmailSenderInput,
   EmailSender,
   ScheduleEmailPayload,
   SendEmailPayload,
   UploadedAttachmentRef,
 } from '@/types/compose';
+import { authService } from '@/services/authService';
 
 export type { ComposeEmailService };
 
 /**
  * Express Backend Integration Contract for Compose Email
  * ------------------------------------------------------
- * Configure VITE_API_BASE_URL in `.env` (e.g. http://localhost:4000).
+ * In development the Vite server proxies `/api` to Express. Set
+ * VITE_API_BASE_URL for a different backend or a production deployment.
  *
  * Expected Express routes:
- * 1. GET  /api/senders           -> { senders: EmailSender[] }
- * 2. POST /api/attachments       -> { attachments: UploadedAttachmentRef[] } (multipart/form-data)
- * 3. POST /api/emails/send       -> ComposeSubmissionResponse
- * 4. POST /api/emails/schedule   -> ComposeSubmissionResponse
+ * 1. GET  /api/v1/senders        -> { success: true, data: Sender[] }
+ * 2. POST /api/v1/senders        -> { success: true, data: Sender }
+ * 3. POST /api/v1/senders/demo   -> { success: true, data: DemoSender } (development only)
+ * 4. POST /api/attachments       -> { attachments: UploadedAttachmentRef[] } (multipart/form-data)
+ * 5. POST /api/emails/send       -> ComposeSubmissionResponse
+ * 6. POST /api/emails/schedule   -> ComposeSubmissionResponse
  */
 export const COMPOSE_ENDPOINTS = {
-  senders: '/api/senders',
+  senders: '/api/v1/senders',
+  createSender: '/api/v1/senders',
+  createDemoSender: '/api/v1/senders/demo',
   uploadAttachments: '/api/attachments',
   sendImmediate: '/api/emails/send',
   scheduleEmail: '/api/emails/schedule',
@@ -41,13 +49,17 @@ export class ComposeServiceError extends Error {
 
 
 function getNormalizedBaseUrl(): string {
+  if (import.meta.env.DEV) {
+    return '';
+  }
+
   const raw = import.meta.env.VITE_API_BASE_URL?.trim() ?? '';
   return raw.replace(/\/+$/, '');
 }
 
 function requireBaseUrl(): string {
   const baseUrl = getNormalizedBaseUrl();
-  if (!baseUrl) {
+  if (!baseUrl && !import.meta.env.DEV) {
     throw new ComposeServiceError(
       'BACKEND_NOT_CONFIGURED',
       'Email backend service is not connected yet. Configure VITE_API_BASE_URL to send or schedule emails.'
@@ -61,14 +73,66 @@ async function parseErrorMessage(
   fallback: string
 ): Promise<string> {
   try {
-    const data = (await response.json()) as { message?: unknown };
+    const data = (await response.json()) as {
+      message?: unknown;
+      error?: { message?: unknown };
+    };
     if (typeof data.message === 'string' && data.message.trim().length > 0) {
       return data.message;
+    }
+    if (
+      typeof data.error?.message === 'string' &&
+      data.error.message.trim().length > 0
+    ) {
+      return data.error.message;
     }
   } catch {
     // Non-JSON response body
   }
   return fallback;
+}
+
+function mapSender(value: unknown): EmailSender | null {
+  if (typeof value !== 'object' || value === null) return null;
+
+  const sender = value as Record<string, unknown>;
+  const name = sender.displayName ?? sender.name;
+  if (
+    typeof sender.id !== 'string' ||
+    typeof sender.email !== 'string' ||
+    typeof name !== 'string' ||
+    typeof sender.status !== 'string'
+  ) {
+    return null;
+  }
+
+  const normalizedStatus = sender.status.toLowerCase();
+  let status: EmailSender['status'] | null = null;
+  if (normalizedStatus === 'active') {
+    status = 'active';
+  } else if (
+    normalizedStatus === 'disabled' ||
+    normalizedStatus === 'inactive' ||
+    normalizedStatus === 'error'
+  ) {
+    status = 'inactive';
+  } else if (normalizedStatus === 'pending') {
+    status = 'pending';
+  }
+
+  if (sender.isDemo !== undefined && typeof sender.isDemo !== 'boolean') {
+    return null;
+  }
+
+  return status
+    ? {
+        id: sender.id,
+        name,
+        email: sender.email,
+        status,
+        isDemo: sender.isDemo === true,
+      }
+    : null;
 }
 
 export function createComposeEmailService(): ComposeEmailService {
@@ -100,15 +164,143 @@ export function createComposeEmailService(): ComposeEmailService {
         throw new ComposeServiceError('REQUEST_FAILED', message);
       }
 
-      const payload = (await response.json()) as { senders?: unknown };
-      if (!Array.isArray(payload.senders)) {
+      const payload = (await response.json()) as { success?: unknown; data?: unknown };
+      if (payload.success !== true || !Array.isArray(payload.data)) {
         throw new ComposeServiceError(
           'INVALID_RESPONSE',
           'Server returned an invalid sender list.'
         );
       }
 
-      return payload.senders as EmailSender[];
+      const senders: EmailSender[] = [];
+      for (const item of payload.data) {
+        const sender = mapSender(item);
+        if (!sender) {
+          throw new ComposeServiceError(
+            'INVALID_RESPONSE',
+            'Server returned an invalid sender account.'
+          );
+        }
+        senders.push(sender);
+      }
+
+      return senders;
+    },
+
+    async createSender(input: CreateEmailSenderInput): Promise<EmailSender> {
+      const baseUrl = requireBaseUrl();
+      const csrfToken = authService.getCsrfToken();
+      if (!csrfToken) {
+        throw new ComposeServiceError(
+          'REQUEST_FAILED',
+          'Your session needs to be verified before adding a sender. Please sign in again.'
+        );
+      }
+
+      let response: Response;
+      try {
+        response = await fetch(`${baseUrl}${COMPOSE_ENDPOINTS.createSender}`, {
+          method: 'POST',
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+            'X-CSRF-Token': csrfToken,
+          },
+          body: JSON.stringify(input),
+        });
+      } catch {
+        throw new ComposeServiceError(
+          'NETWORK_ERROR',
+          'Unable to reach the backend to add this sender.'
+        );
+      }
+
+      if (!response.ok) {
+        const message = await parseErrorMessage(
+          response,
+          'Could not verify this SMTP sender.'
+        );
+        throw new ComposeServiceError('REQUEST_FAILED', message);
+      }
+
+      const payload = (await response.json()) as {
+        success?: unknown;
+        data?: unknown;
+      };
+      if (payload.success !== true) {
+        throw new ComposeServiceError(
+          'INVALID_RESPONSE',
+          'Server returned an invalid sender account response.'
+        );
+      }
+
+      const sender = mapSender(payload.data);
+      if (!sender) {
+        throw new ComposeServiceError(
+          'INVALID_RESPONSE',
+          'Server returned an invalid sender account.'
+        );
+      }
+      return sender;
+    },
+
+    async createDemoSender(input: CreateDemoSenderInput): Promise<EmailSender> {
+      if (!import.meta.env.DEV) {
+        throw new ComposeServiceError(
+          'REQUEST_FAILED',
+          'Demo sender accounts are available only in development.'
+        );
+      }
+
+      const baseUrl = requireBaseUrl();
+      const csrfToken = authService.getCsrfToken();
+      if (!csrfToken) {
+        throw new ComposeServiceError(
+          'REQUEST_FAILED',
+          'Your session needs to be verified before adding a demo sender. Please sign in again.'
+        );
+      }
+
+      let response: Response;
+      try {
+        response = await fetch(`${baseUrl}${COMPOSE_ENDPOINTS.createDemoSender}`, {
+          method: 'POST',
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+            'X-CSRF-Token': csrfToken,
+          },
+          body: JSON.stringify(input),
+        });
+      } catch {
+        throw new ComposeServiceError(
+          'NETWORK_ERROR',
+          'Unable to reach the backend to add a demo sender.'
+        );
+      }
+
+      if (!response.ok) {
+        const message = await parseErrorMessage(
+          response,
+          'Could not add a demo sender.'
+        );
+        throw new ComposeServiceError('REQUEST_FAILED', message);
+      }
+
+      const payload = (await response.json()) as {
+        success?: unknown;
+        data?: unknown;
+      };
+      const sender = payload.success === true ? mapSender(payload.data) : null;
+      if (!sender?.isDemo) {
+        throw new ComposeServiceError(
+          'INVALID_RESPONSE',
+          'Server returned an invalid demo sender response.'
+        );
+      }
+      return sender;
     },
 
     async uploadAttachments(

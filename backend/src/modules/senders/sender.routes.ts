@@ -1,9 +1,11 @@
 import { TenantRole } from '@prisma/client';
 import { Router } from 'express';
+import { env } from '../../config/env';
 import { requireResourceOwnership, requireRoles } from '../../middleware/authorizeTenant';
 import { validateRequest } from '../../middleware/validateRequest';
 import { asyncHandler } from '../../utils/asyncHandler';
 import {
+  createDemoSenderController,
   createSenderController,
   deleteSenderController,
   getSenderByIdController,
@@ -12,6 +14,7 @@ import {
   verifySenderController,
 } from './sender.controller';
 import {
+  createDemoSenderBodySchema,
   createSenderBodySchema,
   listSendersQuerySchema,
   senderIdParamsSchema,
@@ -32,6 +35,15 @@ sendersRouter.post(
   validateRequest({ body: createSenderBodySchema }),
   asyncHandler(createSenderController),
 );
+
+if (env.isDevelopment || env.isTest) {
+  sendersRouter.post(
+    '/demo',
+    requireRoles(TenantRole.OWNER, TenantRole.ADMIN),
+    validateRequest({ body: createDemoSenderBodySchema }),
+    asyncHandler(createDemoSenderController),
+  );
+}
 
 sendersRouter.get(
   '/:id',

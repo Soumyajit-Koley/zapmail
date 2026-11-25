@@ -1,5 +1,6 @@
 export { sendersRouter } from './sender.routes';
 export {
+  createTenantDemoSender,
   createTenantSender,
   deleteOrDisconnectTenantSender,
   getDecryptedSenderSmtpConfig,
@@ -17,6 +18,7 @@ export {
 } from './senderTransportPool';
 export { classifySmtpError, SmtpDeliveryError } from './smtpErrors';
 export type {
+  CreateDemoSenderInput,
   CreateSenderInput,
   DecryptedSmtpConfig,
   DispatchEmailPayload,

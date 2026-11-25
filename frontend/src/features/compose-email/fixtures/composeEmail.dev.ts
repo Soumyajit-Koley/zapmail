@@ -1,5 +1,7 @@
 import type {
   ComposeEmailService,
+  CreateDemoSenderInput,
+  CreateEmailSenderInput,
   EmailSender,
   ScheduleEmailPayload,
   SendEmailPayload,
@@ -37,6 +39,20 @@ export function createDevPreviewComposeService(): ComposeEmailService {
   return {
     async fetchSenders(): Promise<EmailSender[]> {
       return [...DEV_EMAIL_SENDERS];
+    },
+
+    async createSender(_input: CreateEmailSenderInput): Promise<EmailSender> {
+      throw new ComposeServiceError(
+        'BACKEND_NOT_CONFIGURED',
+        'Sender accounts cannot be added in development preview mode.'
+      );
+    },
+
+    async createDemoSender(_input: CreateDemoSenderInput): Promise<EmailSender> {
+      throw new ComposeServiceError(
+        'BACKEND_NOT_CONFIGURED',
+        'Demo sender accounts cannot be added in development preview mode.'
+      );
     },
 
     async uploadAttachments(

@@ -128,13 +128,13 @@ Redis is mounted with a custom configuration (`docker/redis/redis.conf`):
 ## 7. Google OAuth Setup
 
 1. Open [Google Cloud Console](https://console.cloud.google.com/) → **APIs & Services → Credentials → Create Credentials → OAuth client ID (Web application)**.
-2. Add **Authorized JavaScript origins**: `http://localhost:5173` and `http://localhost:4000`.
-3. Add **Authorized redirect URIs**: `http://localhost:4000/api/v1/auth/google/callback`.
+2. Add the frontend's browser-visible origin to **Authorized JavaScript origins** (for example, `http://localhost:5173`).
+3. During local development, add **Authorized redirect URIs** using the frontend origin and callback path (for example, `http://localhost:5173/api/v1/auth/google/callback`). Vite proxies `/api` requests to the backend on port 4000.
 4. Copy the Client ID and Client Secret into `.env`:
    ```env
    GOOGLE_CLIENT_ID=...
    GOOGLE_CLIENT_SECRET=...
-   GOOGLE_CALLBACK_URL=http://localhost:4000/api/v1/auth/google/callback
+   GOOGLE_CALLBACK_URL=http://localhost:5173/api/v1/auth/google/callback
    ```
 5. The flow enforces **PKCE (`S256`)**, single-use Redis **`state`**, OpenID Connect **`nonce`**, browser-bound Login CSRF cookie, verified Google email check, and PostgreSQL-backed revocable HttpOnly sessions.
 

@@ -5,6 +5,22 @@ export interface EmailSender {
   name: string;
   email: string;
   status: EmailSenderStatus;
+  isDemo?: boolean;
+}
+
+export interface CreateEmailSenderInput {
+  email: string;
+  displayName: string;
+  smtpHost: string;
+  smtpPort: number;
+  smtpSecure: boolean;
+  smtpUsername: string;
+  smtpPassword: string;
+}
+
+export interface CreateDemoSenderInput {
+  email: string;
+  displayName: string;
 }
 
 export interface Recipient {
@@ -93,6 +109,8 @@ export interface ComposeServiceErrorState {
 
 export interface ComposeEmailService {
   fetchSenders(signal?: AbortSignal): Promise<EmailSender[]>;
+  createSender(input: CreateEmailSenderInput): Promise<EmailSender>;
+  createDemoSender(input: CreateDemoSenderInput): Promise<EmailSender>;
   uploadAttachments(
     files: readonly File[],
     signal?: AbortSignal

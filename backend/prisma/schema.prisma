@@ -212,6 +212,7 @@ model SenderAccount {
   hourlyLimit           Int          @default(200) @map("hourly_limit")
   minDelayMs            Int          @default(2000) @map("min_delay_ms")
   isDefault             Boolean      @default(false) @map("is_default")
+  isDemo                Boolean      @default(false) @map("is_demo")
   createdAt             DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
   updatedAt             DateTime     @updatedAt @map("updated_at") @db.Timestamptz(3)
 

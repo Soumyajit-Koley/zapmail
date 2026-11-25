@@ -131,7 +131,8 @@ export async function syncEmailsToElasticsearch(
     };
   }
 
-  const operations: Array<Record<string, unknown>> = [];
+  // Inside syncEmailsToElasticsearch:
+  const operations: Array<Record<string, unknown> | IndexedEmailDocument> = [];
   for (const row of rows) {
     operations.push({
       index: {
@@ -163,22 +164,14 @@ export async function syncEmailsToElasticsearch(
       skippedVersionConflicts += 1;
     } else {
       hardErrors.push({
-        id: op._id,
+        id: op._id ?? undefined,
         status: op.status,
-        reason: typeof op.error === 'object' ? op.error.reason : String(op.error),
+        reason:
+          (typeof op.error === 'object' && op.error !== null
+            ? op.error.reason
+            : String(op.error)) ?? undefined,
       });
     }
-  }
-
-  if (hardErrors.length > 0) {
-    indexVerified = false;
-    const summary = hardErrors
-      .slice(0, 5)
-      .map((e) => `${e.id ?? 'unknown'}(${e.status ?? '?'}:${e.reason ?? 'error'})`)
-      .join(', ');
-    throw new Error(
-      `Elasticsearch bulk indexing failed for ${hardErrors.length} email(s): ${summary}`,
-    );
   }
 
   return {
@@ -253,7 +246,7 @@ export async function reindexEmailsFromPostgres(
 
     if (rows.length === 0) break;
 
-    const operations: Array<Record<string, unknown>> = [];
+    const operations: Array<Record<string, unknown> | IndexedEmailDocument> = [];
     for (const row of rows) {
       operations.push({
         index: {

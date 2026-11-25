@@ -8,7 +8,6 @@ import { notFoundHandler } from './middleware/notFoundHandler';
 import { requestLogger } from './middleware/requestLogger';
 import { applySecurityMiddleware } from './middleware/security';
 import { attachmentsRouter } from './modules/attachments';
-import { authRouter } from './modules/auth';
 import { campaignsRouter } from './modules/campaigns';
 import { emailsRouter } from './modules/emails';
 import { healthRouter } from './modules/health/health.routes';
@@ -17,6 +16,7 @@ import { searchRouter } from './modules/search';
 import { sendersRouter } from './modules/senders';
 import { slackRouter } from './modules/slack';
 import { usersRouter } from './modules/users';
+import { authRouter, frontendAuthRouter } from './modules/auth';
 
 export function createApp(): Express {
   const app = express();
@@ -30,6 +30,7 @@ export function createApp(): Express {
 
   // Real Google OAuth & session management
   app.use('/api/v1/auth', authRouter);
+  app.use('/api/auth', frontendAuthRouter);
 
   // Secured Bull Board Queue Monitoring Dashboard (Authenticated Admins Only)
   if (env.BULL_BOARD_ENABLED) {

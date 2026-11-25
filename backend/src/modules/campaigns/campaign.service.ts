@@ -184,11 +184,17 @@ export async function scheduleEmailCampaign(params: {
   // Verify sender belongs to authenticated tenant and is ACTIVE before external Cloudinary I/O
   const senderPreCheck = await prisma.senderAccount.findUnique({
     where: { tenantId_id: { tenantId, id: input.senderId } },
-    select: { id: true, status: true },
+    select: { id: true, status: true, isDemo: true },
   });
 
   if (!senderPreCheck) {
     throw ApiError.notFound('Sender account not found for authenticated tenant');
+  }
+  if (senderPreCheck.isDemo) {
+    throw ApiError.conflict(
+      'Demo sender accounts cannot send email',
+      { code: 'DEMO_SENDER_NOT_SENDABLE' },
+    );
   }
   if (senderPreCheck.status !== SenderStatus.ACTIVE) {
     throw ApiError.conflict(

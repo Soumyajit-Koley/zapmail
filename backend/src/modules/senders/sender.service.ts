@@ -6,6 +6,7 @@ import { decryptSecret, encryptSecret } from '../../utils/crypto';
 import { normalizeEmailAddress } from '../../utils/emailNormalize';
 import {
   PUBLIC_SENDER_SELECT,
+  type CreateDemoSenderInput,
   type CreateSenderInput,
   type DecryptedSmtpConfig,
   type PublicSenderAccount,
@@ -73,8 +74,23 @@ export async function createTenantSender(
   const smtpPasswordEncrypted = encryptSecret(input.smtpPassword);
 
   return withTenantTransaction(tenantId, async (tx) => {
-    const existingCount = await tx.senderAccount.count({ where: { tenantId } });
-    const shouldBeDefault = input.isDefault || existingCount === 0;
+    const existing = await tx.senderAccount.findFirst({
+      where: { tenantId, email: normalizedEmail },
+      select: { id: true, isDemo: true, isDefault: true },
+    });
+    if (existing && !existing.isDemo) {
+      throw ApiError.conflict('A sender account with this email already exists');
+    }
+
+    const activeRealSenderCount = await tx.senderAccount.count({
+      where: {
+        tenantId,
+        status: SenderStatus.ACTIVE,
+        isDemo: false,
+        ...(existing ? { id: { not: existing.id } } : {}),
+      },
+    });
+    const shouldBeDefault = input.isDefault || activeRealSenderCount === 0;
 
     if (shouldBeDefault) {
       await tx.senderAccount.updateMany({
@@ -83,21 +99,76 @@ export async function createTenantSender(
       });
     }
 
+    const senderData = {
+      email: normalizedEmail,
+      displayName: input.displayName.trim(),
+      smtpHost: input.smtpHost.trim(),
+      smtpPort: input.smtpPort,
+      smtpSecure: input.smtpSecure,
+      smtpUsernameEncrypted,
+      smtpPasswordEncrypted,
+      encryptionKeyVersion: 1,
+      status: SenderStatus.ACTIVE,
+      hourlyLimit: input.hourlyLimit,
+      minDelayMs: input.minDelayMs,
+      isDefault: shouldBeDefault,
+      isDemo: false,
+    };
+
+    if (existing) {
+      senderTransportPool.evict(existing.id);
+      return tx.senderAccount.update({
+        where: { tenantId_id: { tenantId, id: existing.id } },
+        data: senderData,
+        select: PUBLIC_SENDER_SELECT,
+      });
+    }
+
+    return tx.senderAccount.create({
+      data: {
+        tenantId,
+        ...senderData,
+      },
+      select: PUBLIC_SENDER_SELECT,
+    });
+  });
+}
+
+export async function createTenantDemoSender(
+  tenantId: string,
+  input: CreateDemoSenderInput,
+): Promise<PublicSenderAccount> {
+  const normalizedEmail = normalizeEmailAddress(input.email);
+
+  return withTenantTransaction(tenantId, async (tx) => {
+    const existing = await tx.senderAccount.findFirst({
+      where: { tenantId, email: normalizedEmail },
+      select: PUBLIC_SENDER_SELECT,
+    });
+    if (existing) {
+      if (!existing.isDemo) {
+        throw ApiError.conflict('A real sender account with this email already exists');
+      }
+      return existing;
+    }
+
+    const existingCount = await tx.senderAccount.count({ where: { tenantId } });
     return tx.senderAccount.create({
       data: {
         tenantId,
         email: normalizedEmail,
-        displayName: input.displayName.trim(),
-        smtpHost: input.smtpHost.trim(),
-        smtpPort: input.smtpPort,
-        smtpSecure: input.smtpSecure,
-        smtpUsernameEncrypted,
-        smtpPasswordEncrypted,
+        displayName: `${input.displayName.trim()} (Demo)`,
+        smtpHost: 'demo.invalid',
+        smtpPort: 465,
+        smtpSecure: true,
+        smtpUsernameEncrypted: encryptSecret('DEMO_ONLY'),
+        smtpPasswordEncrypted: encryptSecret('DEMO_ONLY'),
         encryptionKeyVersion: 1,
         status: SenderStatus.ACTIVE,
-        hourlyLimit: input.hourlyLimit,
-        minDelayMs: input.minDelayMs,
-        isDefault: shouldBeDefault,
+        hourlyLimit: 1,
+        minDelayMs: 0,
+        isDefault: existingCount === 0,
+        isDemo: true,
       },
       select: PUBLIC_SENDER_SELECT,
     });
@@ -116,6 +187,12 @@ export async function getDecryptedSenderSmtpConfig(
 
   if (!record) {
     throw ApiError.notFound('Sender account not found');
+  }
+  if (record.isDemo) {
+    throw ApiError.conflict(
+      'Demo sender accounts cannot send email',
+      { code: 'DEMO_SENDER_NOT_SENDABLE' },
+    );
   }
 
   return {

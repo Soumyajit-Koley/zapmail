@@ -11,6 +11,7 @@ export const PUBLIC_SENDER_SELECT = {
   hourlyLimit: true,
   minDelayMs: true,
   isDefault: true,
+  isDemo: true,
   createdAt: true,
   updatedAt: true,
 } satisfies Prisma.SenderAccountSelect;
@@ -46,6 +47,11 @@ export interface CreateSenderInput {
   hourlyLimit: number;
   minDelayMs: number;
   isDefault: boolean;
+}
+
+export interface CreateDemoSenderInput {
+  email: string;
+  displayName: string;
 }
 
 export interface DispatchEmailPayload {

@@ -32,6 +32,13 @@ export const createSenderBodySchema = z.object({
   isDefault: z.boolean().default(false),
 });
 
+export const createDemoSenderBodySchema = z
+  .object({
+    email: z.string().trim().email('Valid sender email address is required').max(320),
+    displayName: z.string().trim().min(1, 'Display name is required').max(255),
+  })
+  .strict();
+
 export const updateSenderStatusBodySchema = z.object({
   status: z.enum([SenderStatus.ACTIVE, SenderStatus.DISABLED]),
 });

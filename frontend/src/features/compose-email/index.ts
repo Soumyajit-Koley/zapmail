@@ -7,6 +7,10 @@ export {
   type SenderSelectorProps,
 } from './components/SenderSelector';
 export {
+  AddSenderDialog,
+  type AddSenderDialogProps,
+} from './components/AddSenderDialog';
+export {
   RecipientInput,
   type RecipientInputProps,
 } from './components/RecipientInput';

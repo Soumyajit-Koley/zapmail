@@ -9,6 +9,8 @@ import type {
   ComposeFormErrors,
   ComposeServiceErrorState,
   ComposeSubmissionResponse,
+  CreateDemoSenderInput,
+  CreateEmailSenderInput,
   EmailAttachment,
   EmailSender,
   Recipient,
@@ -115,6 +117,44 @@ export function useComposeEmail({
   const [submissionResult, setSubmissionResult] =
     useState<ComposeSubmissionResponse | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+
+  const addSender = useCallback(
+    async (input: CreateEmailSenderInput) => {
+      const sender = await resolvedService.createSender(input);
+      setSenders((currentSenders) =>
+        currentSenders.some((current) => current.id === sender.id)
+          ? currentSenders
+          : [...currentSenders, sender]
+      );
+      setSelectedSenderId(sender.id);
+      setFormErrors((currentErrors) =>
+        currentErrors.senderId
+          ? { ...currentErrors, senderId: undefined }
+          : currentErrors
+      );
+      return sender;
+    },
+    [resolvedService]
+  );
+
+  const addDemoSender = useCallback(
+    async (input: CreateDemoSenderInput) => {
+      const sender = await resolvedService.createDemoSender(input);
+      setSenders((currentSenders) =>
+        currentSenders.some((current) => current.id === sender.id)
+          ? currentSenders
+          : [...currentSenders, sender]
+      );
+      setSelectedSenderId(sender.id);
+      setFormErrors((currentErrors) =>
+        currentErrors.senderId
+          ? { ...currentErrors, senderId: undefined }
+          : currentErrors
+      );
+      return sender;
+    },
+    [resolvedService]
+  );
 
   const submitLockRef = useRef(false);
   const attachmentsRef = useRef<EmailAttachment[]>([]);
@@ -258,8 +298,14 @@ export function useComposeEmail({
   } => {
     const errors: ComposeFormErrors = {};
 
-    if (!selectedSenderId) {
+    const selectedSender = senders.find(
+      (sender) => sender.id === selectedSenderId
+    );
+    if (!selectedSender) {
       errors.senderId = 'Please select a sender account.';
+    } else if (selectedSender.isDemo) {
+      errors.senderId =
+        'This demo sender cannot send email. Add a real SMTP sender to continue.';
     }
 
     if (recipients.length === 0) {
@@ -307,6 +353,7 @@ export function useComposeEmail({
     };
   }, [
     selectedSenderId,
+    senders,
     recipients.length,
     subject,
     isBodyEmpty,
@@ -410,6 +457,8 @@ export function useComposeEmail({
     senders,
     selectedSenderId,
     isLoadingSenders,
+    addSender,
+    addDemoSender,
     recipients,
     subject,
     delayBetweenEmails,

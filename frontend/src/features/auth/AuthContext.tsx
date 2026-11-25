@@ -159,6 +159,8 @@ export function AuthProvider({ children }: AuthProviderProps) {
       setStatus('unauthenticated');
     } catch (err) {
       setError(toAuthError(err));
+      setUser(null);
+      setStatus('unauthenticated');
     } finally {
       submissionLockRef.current = false;
     }

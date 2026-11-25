@@ -52,7 +52,7 @@ export async function dispatchEmailViaSender(
     });
 
     const smtpMessageId = info.messageId;
-    const rawPreviewUrl = nodemailer.getTestMessageUrl(info);
+    const rawPreviewUrl = nodemailer.getTestMessageUrl({ ...info, pending: [] });
     const etherealPreviewUrl = typeof rawPreviewUrl === 'string' ? rawPreviewUrl : null;
     const sentAt = new Date();
 

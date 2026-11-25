@@ -31,6 +31,7 @@ vi.mock('../src/modules/auth/session.service', async (importOriginal) => {
 
 const mockListTenantSenders = vi.fn();
 const mockCreateTenantSender = vi.fn();
+const mockCreateTenantDemoSender = vi.fn();
 const mockGetTenantSenderById = vi.fn();
 const mockDeleteOrDisconnectTenantSender = vi.fn();
 
@@ -40,6 +41,7 @@ vi.mock('../src/modules/senders/sender.service', async (importOriginal) => {
     ...actual,
     listTenantSenders: (...args: unknown[]) => mockListTenantSenders(...args),
     createTenantSender: (...args: unknown[]) => mockCreateTenantSender(...args),
+    createTenantDemoSender: (...args: unknown[]) => mockCreateTenantDemoSender(...args),
     getTenantSenderById: (...args: unknown[]) => mockGetTenantSenderById(...args),
     deleteOrDisconnectTenantSender: (...args: unknown[]) =>
       mockDeleteOrDisconnectTenantSender(...args),
@@ -106,6 +108,15 @@ describe('Multi-Sender Accounts API & Reusable Transport Pool', () => {
     updatedAt: new Date().toISOString(),
   };
 
+  const publicDemoSender = {
+    ...publicSender,
+    email: ownerAuth.user.email,
+    displayName: `${ownerAuth.user.name} (Demo)`,
+    smtpHost: 'demo.invalid',
+    isDefault: false,
+    isDemo: true,
+  };
+
   beforeEach(() => {
     vi.clearAllMocks();
     mockResolveSessionContext.mockResolvedValue(ownerAuth);
@@ -154,6 +165,52 @@ describe('Multi-Sender Accounts API & Reusable Transport Pool', () => {
     );
     expect(res.body.data.smtpPassword).toBeUndefined();
     expect(res.body.data.smtpUsername).toBeUndefined();
+  });
+
+  it('POST /api/v1/senders/demo creates a protected, non-sendable demo sender', async () => {
+    mockCreateTenantDemoSender.mockResolvedValueOnce(publicDemoSender);
+
+    const res = await request(app)
+      .post('/api/v1/senders/demo')
+      .set('Cookie', ['zapmail_session=valid-token', `zapmail_csrf=${rawCsrf}`])
+      .set('X-CSRF-Token', rawCsrf)
+      .send({
+        email: ownerAuth.user.email,
+        displayName: ownerAuth.user.name,
+      });
+
+    expect(res.status).toBe(201);
+    expect(mockCreateTenantDemoSender).toHaveBeenCalledWith(
+      ownerAuth.tenant.id,
+      { email: ownerAuth.user.email, displayName: ownerAuth.user.name },
+    );
+    expect(res.body.data.isDemo).toBe(true);
+    expect(res.body.data.smtpPasswordEncrypted).toBeUndefined();
+  });
+
+  it('POST /api/v1/senders/demo still requires CSRF protection', async () => {
+    const res = await request(app)
+      .post('/api/v1/senders/demo')
+      .set('Cookie', ['zapmail_session=valid-token'])
+      .send({
+        email: ownerAuth.user.email,
+        displayName: ownerAuth.user.name,
+      });
+
+    expect(res.status).toBe(403);
+    expect(mockCreateTenantDemoSender).not.toHaveBeenCalled();
+  });
+
+  it('POST /api/v1/senders/demo still requires an authenticated session', async () => {
+    const res = await request(app)
+      .post('/api/v1/senders/demo')
+      .send({
+        email: ownerAuth.user.email,
+        displayName: ownerAuth.user.name,
+      });
+
+    expect(res.status).toBe(401);
+    expect(mockCreateTenantDemoSender).not.toHaveBeenCalled();
   });
 
   it('GET /api/v1/senders/:id returns single sender without credentials', async () => {
