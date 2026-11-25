@@ -1,0 +1,95 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: zapmail-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-zapmail}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-zapmail_dev_password}
+      POSTGRES_DB: ${POSTGRES_DB:-zapmail}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - zapmail_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-zapmail} -d ${POSTGRES_DB:-zapmail}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  # redis:
+  #   image: redis:7-alpine
+  #   container_name: zapmail-redis
+  #   restart: unless-stopped
+  #   command: ["redis-server", "/usr/local/etc/redis/redis.conf"]
+  #   ports:
+  #     - "${REDIS_PORT:-6379}:6379"
+  #   volumes:
+  #     - ./docker/redis/redis.conf:/usr/local/etc/redis/redis.conf:ro
+  #     - zapmail_redis_data:/data
+  #   healthcheck:
+  #     test: ["CMD", "redis-cli", "ping"]
+  #     interval: 10s
+  #     timeout: 5s
+  #     retries: 5
+  #     start_period: 5s
+
+  redis:
+    image: redis:7-alpine
+    container_name: zapmail-redis
+    restart: unless-stopped
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --appendfsync
+      - everysec
+      - --maxmemory
+      - 512mb
+      - --maxmemory-policy
+      - noeviction
+      - --save
+      - "900 1"
+      - --save
+      - "300 10"
+      - --save
+      - "60 10000"
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - zapmail_redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.15.3
+    container_name: zapmail-elasticsearch
+    restart: unless-stopped
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=false
+      - xpack.security.http.ssl.enabled=false
+      - ES_JAVA_OPTS=-Xms512m -Xmx512m
+    ports:
+      - "${ELASTICSEARCH_PORT:-9200}:9200"
+    volumes:
+      - zapmail_elasticsearch_data:/usr/share/elasticsearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:9200/_cluster/health?wait_for_status=yellow&timeout=5s || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+
+volumes:
+  zapmail_postgres_data:
+    driver: local
+  zapmail_redis_data:
+    driver: local
+  zapmail_elasticsearch_data:
+    driver: local

@@ -1,0 +1,485 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================================================
+// ENUMS
+// ============================================================================
+
+enum TenantRole {
+  OWNER  @map("owner")
+  ADMIN  @map("admin")
+  MEMBER @map("member")
+
+  @@map("tenant_role")
+}
+
+enum SenderStatus {
+  ACTIVE   @map("active")
+  DISABLED @map("disabled")
+  ERROR    @map("error")
+
+  @@map("sender_status")
+}
+
+enum CampaignStatus {
+  SCHEDULED        @map("scheduled")
+  IN_PROGRESS      @map("in_progress")
+  COMPLETED        @map("completed")
+  PARTIALLY_FAILED @map("partially_failed")
+  FAILED           @map("failed")
+  CANCELLED        @map("cancelled")
+
+  @@map("campaign_status")
+}
+
+enum EmailStatus {
+  SCHEDULED        @map("scheduled")
+  QUEUED           @map("queued")
+  SENDING          @map("sending")
+  SENT             @map("sent")
+  FAILED           @map("failed")
+  DELIVERY_UNKNOWN @map("delivery_unknown")
+  CANCELLED        @map("cancelled")
+
+  @@map("email_status")
+}
+
+enum EmailAttemptStatus {
+  STARTED   @map("started")
+  SUCCEEDED @map("succeeded")
+  FAILED    @map("failed")
+  UNKNOWN   @map("unknown")
+
+  @@map("email_attempt_status")
+}
+
+enum AttachmentResourceType {
+  IMAGE @map("image")
+  VIDEO @map("video")
+  RAW   @map("raw")
+
+  @@map("attachment_resource_type")
+}
+
+enum IdempotencyStatus {
+  IN_PROGRESS @map("in_progress")
+  COMPLETED   @map("completed")
+  FAILED      @map("failed")
+
+  @@map("idempotency_status")
+}
+
+enum OutboxEventStatus {
+  PENDING    @map("pending")
+  PROCESSING @map("processing")
+  PUBLISHED  @map("published")
+  FAILED     @map("failed")
+
+  @@map("outbox_event_status")
+}
+
+enum SlackConnectionStatus {
+  ACTIVE  @map("active")
+  REVOKED @map("revoked")
+  ERROR   @map("error")
+
+  @@map("slack_connection_status")
+}
+
+enum RateLimitType {
+  SENDER_HOURLY_LIMIT    @map("sender_hourly_limit")
+  CAMPAIGN_HOURLY_LIMIT  @map("campaign_hourly_limit")
+  MIN_DELAY_SPACING      @map("min_delay_spacing")
+  SMTP_PROVIDER_THROTTLE @map("smtp_provider_throttle")
+
+  @@map("rate_limit_type")
+}
+
+enum SlackNotificationStatus {
+  PENDING @map("pending")
+  SENT    @map("sent")
+  SKIPPED @map("skipped")
+  FAILED  @map("failed")
+
+  @@map("slack_notification_status")
+}
+
+// ============================================================================
+// 1. USER, 2. TENANT, 3. TENANT MEMBERSHIP & USER SESSIONS
+// ============================================================================
+
+model User {
+  id           String   @id @default(uuid()) @db.Uuid
+  name         String   @db.VarChar(255)
+  email        String   @unique @db.VarChar(320)
+  avatar       String?  @db.Text
+  googleId     String?  @unique @map("google_id") @db.VarChar(255)
+  passwordHash String?  @map("password_hash") @db.Text
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt    DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  memberships         TenantMembership[]
+  sessions            UserSession[]
+  createdCampaigns    EmailCampaign[]    @relation("CampaignCreatedBy")
+  uploadedAttachments EmailAttachment[]  @relation("AttachmentUploadedBy")
+  slackConnections    SlackConnection[]  @relation("SlackConnectedBy")
+
+  @@map("users")
+}
+
+model Tenant {
+  id        String   @id @default(uuid()) @db.Uuid
+  name      String   @db.VarChar(255)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  memberships        TenantMembership[]
+  sessions           UserSession[]
+  senderAccounts     SenderAccount[]
+  emailCampaigns     EmailCampaign[]
+  emailMessages      EmailMessage[]
+  emailAttempts      EmailAttempt[]
+  emailAttachments   EmailAttachment[]
+  idempotencyRecords IdempotencyRecord[]
+  outboxEvents       OutboxEvent[]
+  slackConnections   SlackConnection[]
+  rateLimitEvents    RateLimitEvent[]
+
+  @@map("tenants")
+}
+
+model TenantMembership {
+  id        String     @id @default(uuid()) @db.Uuid
+  tenantId  String     @map("tenant_id") @db.Uuid
+  userId    String     @map("user_id") @db.Uuid
+  role      TenantRole @default(MEMBER)
+  createdAt DateTime   @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime   @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, userId])
+  @@index([userId])
+  @@index([tenantId, role])
+  @@map("tenant_memberships")
+}
+
+model UserSession {
+  id             String    @id @default(uuid()) @db.Uuid
+  userId         String    @map("user_id") @db.Uuid
+  activeTenantId String    @map("active_tenant_id") @db.Uuid
+  tokenHash      String    @unique @map("token_hash") @db.VarChar(128)
+  csrfTokenHash  String    @map("csrf_token_hash") @db.VarChar(128)
+  ipAddress      String?   @map("ip_address") @db.VarChar(64)
+  userAgent      String?   @map("user_agent") @db.VarChar(512)
+  expiresAt      DateTime  @map("expires_at") @db.Timestamptz(3)
+  revokedAt      DateTime? @map("revoked_at") @db.Timestamptz(3)
+  lastAccessedAt DateTime  @default(now()) @map("last_accessed_at") @db.Timestamptz(3)
+  createdAt      DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  user         User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  activeTenant Tenant @relation(fields: [activeTenantId], references: [id], onDelete: Cascade)
+
+  @@index([userId, revokedAt])
+  @@index([activeTenantId])
+  @@index([expiresAt])
+  @@map("user_sessions")
+}
+
+// ============================================================================
+// 4. SENDER ACCOUNT (ENCRYPTED SMTP CREDENTIALS)
+// ============================================================================
+
+model SenderAccount {
+  id                    String       @id @default(uuid()) @db.Uuid
+  tenantId              String       @map("tenant_id") @db.Uuid
+  email                 String       @db.VarChar(320)
+  displayName           String       @map("display_name") @db.VarChar(255)
+  smtpHost              String       @default("smtp.ethereal.email") @map("smtp_host") @db.VarChar(255)
+  smtpPort              Int          @default(587) @map("smtp_port")
+  smtpSecure            Boolean      @default(false) @map("smtp_secure")
+  smtpUsernameEncrypted String       @map("smtp_username_encrypted") @db.Text
+  smtpPasswordEncrypted String       @map("smtp_password_encrypted") @db.Text
+  encryptionKeyVersion  Int          @default(1) @map("encryption_key_version")
+  status                SenderStatus @default(ACTIVE)
+  hourlyLimit           Int          @default(200) @map("hourly_limit")
+  minDelayMs            Int          @default(2000) @map("min_delay_ms")
+  isDefault             Boolean      @default(false) @map("is_default")
+  createdAt             DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt             DateTime     @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  tenant          Tenant           @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  emailCampaigns  EmailCampaign[]
+  emailMessages   EmailMessage[]
+  rateLimitEvents RateLimitEvent[]
+
+  @@unique([tenantId, email])
+  @@unique([tenantId, id])
+  @@index([tenantId, status])
+  @@map("sender_accounts")
+}
+
+// ============================================================================
+// 5. EMAIL CAMPAIGN
+// ============================================================================
+
+model EmailCampaign {
+  id                   String         @id @default(uuid()) @db.Uuid
+  tenantId             String         @map("tenant_id") @db.Uuid
+  senderId             String         @map("sender_id") @db.Uuid
+  createdByUserId      String?        @map("created_by_user_id") @db.Uuid
+  subject              String         @db.VarChar(998)
+  bodyHtml             String         @map("body_html") @db.Text
+  bodyText             String         @map("body_text") @db.Text
+  startAt              DateTime       @map("start_at") @db.Timestamptz(3)
+  delayBetweenEmailsMs Int            @default(2000) @map("delay_between_emails_ms")
+  hourlyLimit          Int            @default(200) @map("hourly_limit")
+  totalRecipients      Int            @map("total_recipients")
+  status               CampaignStatus @default(SCHEDULED)
+  createdAt            DateTime       @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt            DateTime       @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  tenant          Tenant            @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  sender          SenderAccount     @relation(fields: [tenantId, senderId], references: [tenantId, id], onDelete: Restrict)
+  createdByUser   User?             @relation("CampaignCreatedBy", fields: [createdByUserId], references: [id], onDelete: SetNull)
+  messages        EmailMessage[]
+  attachments     EmailAttachment[]
+  rateLimitEvents RateLimitEvent[]
+
+  @@unique([tenantId, id])
+  @@index([tenantId, createdAt(sort: Desc)])
+  @@index([tenantId, senderId])
+  @@index([tenantId, status])
+  @@map("email_campaigns")
+}
+
+// ============================================================================
+// 6. EMAIL MESSAGE
+// ============================================================================
+
+model EmailMessage {
+  id                       String      @id @default(uuid()) @db.Uuid
+  campaignId               String      @map("campaign_id") @db.Uuid
+  tenantId                 String      @map("tenant_id") @db.Uuid
+  senderId                 String      @map("sender_id") @db.Uuid
+  recipientEmail           String      @map("recipient_email") @db.VarChar(320)
+  recipientEmailNormalized String      @map("recipient_email_normalized") @db.VarChar(320)
+  subject                  String      @db.VarChar(998)
+  bodyHtml                 String      @map("body_html") @db.Text
+  bodyText                 String      @map("body_text") @db.Text
+  scheduledAt              DateTime    @map("scheduled_at") @db.Timestamptz(3)
+  sentAt                   DateTime?   @map("sent_at") @db.Timestamptz(3)
+  status                   EmailStatus @default(SCHEDULED)
+  bullJobId                String?     @unique @map("bull_job_id") @db.VarChar(255)
+  messageId                String?     @map("message_id") @db.VarChar(512)
+  etherealPreviewUrl       String?     @map("ethereal_preview_url") @db.Text
+  errorMessage             String?     @map("error_message") @db.Text
+  attemptCount             Int         @default(0) @map("attempt_count")
+  maxAttempts              Int         @default(5) @map("max_attempts")
+  lockedAt                 DateTime?   @map("locked_at") @db.Timestamptz(3)
+  lockedByWorkerId         String?     @map("locked_by_worker_id") @db.VarChar(128)
+  esVersion                Int         @default(1) @map("es_version")
+  createdAt                DateTime    @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt                DateTime    @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  tenant          Tenant            @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  campaign        EmailCampaign     @relation(fields: [tenantId, campaignId], references: [tenantId, id], onDelete: Cascade)
+  sender          SenderAccount     @relation(fields: [tenantId, senderId], references: [tenantId, id], onDelete: Restrict)
+  attempts        EmailAttempt[]
+  attachments     EmailAttachment[]
+  rateLimitEvents RateLimitEvent[]
+
+  @@unique([campaignId, recipientEmailNormalized])
+  @@unique([tenantId, id])
+  @@index([tenantId, status, scheduledAt])
+  @@index([tenantId, status, sentAt(sort: Desc)])
+  @@index([tenantId, senderId, status])
+  @@index([tenantId, recipientEmailNormalized])
+  @@index([status, scheduledAt])
+  @@index([status, lockedAt])
+  @@map("email_messages")
+}
+
+// ============================================================================
+// 7. EMAIL ATTEMPT
+// ============================================================================
+
+model EmailAttempt {
+  id               String             @id @default(uuid()) @db.Uuid
+  tenantId         String             @map("tenant_id") @db.Uuid
+  emailId          String             @map("email_id") @db.Uuid
+  attemptNumber    Int                @map("attempt_number")
+  status           EmailAttemptStatus @default(STARTED)
+  attemptedAt      DateTime           @default(now()) @map("attempted_at") @db.Timestamptz(3)
+  completedAt      DateTime?          @map("completed_at") @db.Timestamptz(3)
+  errorMessage     String?            @map("error_message") @db.Text
+  smtpMessageId    String?            @map("smtp_message_id") @db.VarChar(512)
+  smtpResponseCode String?            @map("smtp_response_code") @db.VarChar(32)
+  workerId         String?            @map("worker_id") @db.VarChar(128)
+
+  tenant Tenant       @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  email  EmailMessage @relation(fields: [tenantId, emailId], references: [tenantId, id], onDelete: Cascade)
+
+  @@unique([emailId, attemptNumber])
+  @@index([tenantId, emailId, attemptedAt(sort: Desc)])
+  @@index([tenantId, status])
+  @@map("email_attempts")
+}
+
+// ============================================================================
+// 8. EMAIL ATTACHMENT (CLOUDINARY)
+// ============================================================================
+
+model EmailAttachment {
+  id                     String                 @id @default(uuid()) @db.Uuid
+  tenantId               String                 @map("tenant_id") @db.Uuid
+  campaignId             String?                @map("campaign_id") @db.Uuid
+  emailId                String?                @map("email_id") @db.Uuid
+  uploadedByUserId       String?                @map("uploaded_by_user_id") @db.Uuid
+  originalFilename       String                 @map("original_filename") @db.VarChar(512)
+  mimeType               String                 @map("mime_type") @db.VarChar(255)
+  extension              String                 @db.VarChar(32)
+  sizeBytes              Int                    @map("size_bytes")
+  cloudinaryPublicId     String                 @unique @map("cloudinary_public_id") @db.VarChar(512)
+  cloudinarySecureUrl    String                 @map("cloudinary_secure_url") @db.Text
+  cloudinaryResourceType AttachmentResourceType @map("cloudinary_resource_type")
+  thumbnailUrl           String?                @map("thumbnail_url") @db.Text
+  createdAt              DateTime               @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  tenant         Tenant         @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  campaign       EmailCampaign? @relation(fields: [tenantId, campaignId], references: [tenantId, id], onDelete: Cascade)
+  email          EmailMessage?  @relation(fields: [tenantId, emailId], references: [tenantId, id], onDelete: Cascade)
+  uploadedByUser User?          @relation("AttachmentUploadedBy", fields: [uploadedByUserId], references: [id], onDelete: SetNull)
+
+  @@index([tenantId, campaignId])
+  @@index([tenantId, emailId])
+  @@index([tenantId, createdAt])
+  @@map("email_attachments")
+}
+
+// ============================================================================
+// 9. IDEMPOTENCY RECORD
+// ============================================================================
+
+model IdempotencyRecord {
+  id             String            @id @default(uuid()) @db.Uuid
+  tenantId       String            @map("tenant_id") @db.Uuid
+  idempotencyKey String            @map("idempotency_key") @db.VarChar(255)
+  method         String            @db.VarChar(16)
+  endpoint       String            @db.VarChar(255)
+  requestHash    String            @map("request_hash") @db.VarChar(128)
+  status         IdempotencyStatus @default(IN_PROGRESS)
+  responseStatus Int?              @map("response_status")
+  responseBody   Json?             @map("response_body")
+  expiresAt      DateTime          @map("expires_at") @db.Timestamptz(3)
+  createdAt      DateTime          @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt      DateTime          @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, idempotencyKey])
+  @@index([expiresAt])
+  @@map("idempotency_records")
+}
+
+// ============================================================================
+// 10. OUTBOX EVENT
+// ============================================================================
+
+model OutboxEvent {
+  id            String            @id @default(uuid()) @db.Uuid
+  tenantId      String            @map("tenant_id") @db.Uuid
+  aggregateType String            @map("aggregate_type") @db.VarChar(64)
+  aggregateId   String            @map("aggregate_id") @db.Uuid
+  eventType     String            @map("event_type") @db.VarChar(128)
+  payload       Json
+  status        OutboxEventStatus @default(PENDING)
+  attempts      Int               @default(0)
+  maxAttempts   Int               @default(10) @map("max_attempts")
+  availableAt   DateTime          @default(now()) @map("available_at") @db.Timestamptz(3)
+  publishedAt   DateTime?         @map("published_at") @db.Timestamptz(3)
+  lastError     String?           @map("last_error") @db.Text
+  createdAt     DateTime          @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt     DateTime          @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@index([status, availableAt])
+  @@index([tenantId, aggregateType, aggregateId])
+  @@index([tenantId, createdAt(sort: Desc)])
+  @@map("outbox_events")
+}
+
+// ============================================================================
+// 11. SLACK CONNECTION
+// ============================================================================
+
+model SlackConnection {
+  id                      String                @id @default(uuid()) @db.Uuid
+  tenantId                String                @map("tenant_id") @db.Uuid
+  connectedByUserId       String?               @map("connected_by_user_id") @db.Uuid
+  workspaceId             String                @map("workspace_id") @db.VarChar(128)
+  workspaceName           String                @map("workspace_name") @db.VarChar(255)
+  botUserId               String?               @map("bot_user_id") @db.VarChar(128)
+  accessTokenEncrypted    String?               @map("access_token_encrypted") @db.Text
+  refreshTokenEncrypted   String?               @map("refresh_token_encrypted") @db.Text
+  webhookUrlEncrypted     String?               @map("webhook_url_encrypted") @db.Text
+  webhookConfigurationUrl String?               @map("webhook_configuration_url") @db.Text
+  tokenExpiresAt          DateTime?             @map("token_expires_at") @db.Timestamptz(3)
+  encryptionKeyVersion    Int                   @default(1) @map("encryption_key_version")
+  scopes                  String                @db.Text
+  defaultChannelId        String?               @map("default_channel_id") @db.VarChar(128)
+  defaultChannelName      String?               @map("default_channel_name") @db.VarChar(255)
+  status                  SlackConnectionStatus @default(ACTIVE)
+  lastError               String?               @map("last_error") @db.Text
+  disconnectedAt          DateTime?             @map("disconnected_at") @db.Timestamptz(3)
+  createdAt               DateTime              @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt               DateTime              @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  tenant          Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  connectedByUser User?  @relation("SlackConnectedBy", fields: [connectedByUserId], references: [id], onDelete: SetNull)
+
+  @@unique([tenantId, workspaceId])
+  @@index([tenantId, status])
+  @@map("slack_connections")
+}
+
+// ============================================================================
+// 12. RATE LIMIT EVENT
+// ============================================================================
+
+model RateLimitEvent {
+  id                      String                   @id @default(uuid()) @db.Uuid
+  tenantId                String                   @map("tenant_id") @db.Uuid
+  senderId                String                   @map("sender_id") @db.Uuid
+  campaignId              String?                  @map("campaign_id") @db.Uuid
+  emailId                 String?                  @map("email_id") @db.Uuid
+  limitType               RateLimitType            @map("limit_type")
+  windowStart             DateTime                 @map("window_start") @db.Timestamptz(3)
+  windowEnd               DateTime                 @map("window_end") @db.Timestamptz(3)
+  currentCount            Int                      @map("current_count")
+  limitValue              Int                      @map("limit_value")
+  deferredUntil           DateTime                 @map("deferred_until") @db.Timestamptz(3)
+  workerId                String?                  @map("worker_id") @db.VarChar(128)
+  slackNotificationStatus SlackNotificationStatus? @map("slack_notification_status")
+  slackNotifiedAt         DateTime?                @map("slack_notified_at") @db.Timestamptz(3)
+  slackNotificationError  String?                  @map("slack_notification_error") @db.Text
+  createdAt               DateTime                 @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  tenant   Tenant         @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  sender   SenderAccount  @relation(fields: [tenantId, senderId], references: [tenantId, id], onDelete: Cascade)
+  campaign EmailCampaign? @relation(fields: [tenantId, campaignId], references: [tenantId, id], onDelete: Cascade)
+  email    EmailMessage?  @relation(fields: [tenantId, emailId], references: [tenantId, id], onDelete: Cascade)
+
+  @@index([tenantId, senderId, createdAt(sort: Desc)])
+  @@index([tenantId, emailId])
+  @@index([deferredUntil])
+  @@map("rate_limit_events")
+}
