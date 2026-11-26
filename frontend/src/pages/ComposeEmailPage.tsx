@@ -63,7 +63,10 @@ export function ComposeEmailPage({
     setScheduledAt,
     dismissSubmissionError,
     submitEmail,
-  } = useComposeEmail({ isPreviewMode });
+  } = useComposeEmail({
+    isPreviewMode,
+    preferredSenderEmail: isPreviewMode ? undefined : user?.email,
+  });
 
   const handleBack = () => {
     if (window.history.length > 1) {

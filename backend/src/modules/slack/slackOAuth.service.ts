@@ -18,6 +18,14 @@ const SLACK_TOKEN_EXCHANGE_URL = 'https://slack.com/api/oauth.v2.access';
 const SLACK_AUTH_REVOKE_URL = 'https://slack.com/api/auth.revoke';
 const SLACK_OAUTH_STATE_TTL_SECONDS = 10 * 60;
 
+export function isSlackOAuthConfigured(): boolean {
+  return [env.SLACK_CLIENT_ID, env.SLACK_CLIENT_SECRET].every(
+    (value) =>
+      value.trim().length > 0 &&
+      !/^(your_|replace_|changeme|todo)/i.test(value.trim()),
+  );
+}
+
 function stateRedisKey(state: string): string {
   return `${env.REDIS_KEY_PREFIX}:oauth:slack:state:${sha256Hex(state)}`;
 }
@@ -45,6 +53,12 @@ export async function createSlackAuthorizationRequest(params: {
   txBindingToken: string;
   ttlSeconds: number;
 }> {
+  if (!isSlackOAuthConfigured()) {
+    throw ApiError.serviceUnavailable(
+      'Slack OAuth is not configured. Set SLACK_CLIENT_ID and SLACK_CLIENT_SECRET.',
+    );
+  }
+
   const state = crypto.randomBytes(32).toString('base64url');
   const txBindingToken = crypto.randomBytes(32).toString('base64url');
 

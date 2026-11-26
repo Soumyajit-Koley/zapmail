@@ -2,6 +2,7 @@ import { memo } from 'react';
 import { LogOut, X } from 'lucide-react';
 import { BrandLogo } from '@/components/common/BrandLogo';
 import { Button } from '@/components/ui';
+import { SlackConnectionControl } from './SlackConnectionControl';
 import { SidebarNav } from './SidebarNav';
 import { UserProfileMenu } from './UserProfileMenu';
 import type { User } from '@/types/auth';
@@ -77,6 +78,8 @@ export const DashboardSidePanel = memo(function DashboardSidePanel({
         counts={counts}
         onNavigate={onCloseMobile}
       />
+
+      <SlackConnectionControl isPreviewMode={isPreviewMode} />
 
       {/* Bottom logout section */}
       <div className="mt-auto pt-4">

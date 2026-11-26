@@ -120,6 +120,15 @@ export function RecipientInput({
     }
   };
 
+  const handleAddDraft = () => {
+    if (!draftValue.trim()) return;
+    const tokens = splitManualRecipientInput(draftValue);
+    const clean = commitTokens(tokens);
+    if (clean) {
+      setDraftValue('');
+    }
+  };
+
   const handlePaste = (event: ClipboardEvent<HTMLInputElement>) => {
     const pasted = event.clipboardData.getData('text');
     if (/[\s,;]+/.test(pasted)) {
@@ -198,6 +207,18 @@ export function RecipientInput({
             className="min-w-[165px] flex-1 bg-transparent text-[13.5px] text-[var(--zm-text-primary)] placeholder:text-[var(--zm-text-muted)] focus:outline-none disabled:opacity-60"
           />
         </div>
+
+        {draftValue.trim() ? (
+          <button
+            type="button"
+            disabled={disabled}
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={handleAddDraft}
+            className="shrink-0 rounded-[var(--zm-radius-sm)] px-1.5 py-1 text-[12px] font-medium text-[var(--zm-color-primary)] transition-colors hover:bg-[var(--zm-bg-brand-soft)] disabled:opacity-50"
+          >
+            Add
+          </button>
+        ) : null}
 
         <RecipientUploader
           existingRecipients={recipients}

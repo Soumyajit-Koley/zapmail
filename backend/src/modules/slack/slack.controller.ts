@@ -9,6 +9,7 @@ import {
   createSlackAuthorizationRequest,
   disconnectTenantSlack,
   getTenantSlackStatus,
+  isSlackOAuthConfigured,
 } from './slackOAuth.service';
 
 function buildSlackOAuthCookieOptions(maxAgeMs?: number): CookieOptions {
@@ -83,7 +84,10 @@ export async function getSlackStatusController(req: Request, res: Response): Pro
   const tenantId = getAuthenticatedTenantId(req);
   const status = await getTenantSlackStatus(tenantId);
 
-  sendSuccess(req, res, status);
+  sendSuccess(req, res, {
+    ...status,
+    oauthConfigured: isSlackOAuthConfigured(),
+  });
 }
 
 export async function disconnectSlackController(req: Request, res: Response): Promise<void> {

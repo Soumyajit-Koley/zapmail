@@ -50,6 +50,41 @@ const ALLOWED_ATTACHMENT_EXTENSIONS = new Set([
   'zip',
 ]);
 
+const BLOCK_TAGS = new Set([
+  'ADDRESS',
+  'BLOCKQUOTE',
+  'DIV',
+  'H1',
+  'H2',
+  'H3',
+  'LI',
+  'OL',
+  'P',
+  'PRE',
+  'UL',
+]);
+
+function htmlToPlainText(html: string): string {
+  const parsed = new DOMParser().parseFromString(html, 'text/html');
+
+  const readNode = (node: Node): string => {
+    if (node.nodeType === Node.TEXT_NODE) return node.textContent ?? '';
+    if (node.nodeType !== Node.ELEMENT_NODE) return '';
+
+    const element = node as HTMLElement;
+    if (element.tagName === 'BR') return '\n';
+
+    const contents = Array.from(element.childNodes, readNode).join('');
+    return BLOCK_TAGS.has(element.tagName) ? `${contents}\n` : contents;
+  };
+
+  return Array.from(parsed.body.childNodes, readNode)
+    .join('')
+    .replace(/[\t ]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
 function isSupportedAttachment(file: File): boolean {
   const mime = file.type.toLowerCase();
   if (ALLOWED_ATTACHMENT_MIME_PREFIXES.some((prefix) => mime.startsWith(prefix))) {
@@ -79,11 +114,13 @@ function toComposeError(err: unknown): ComposeServiceErrorState {
 export interface UseComposeEmailOptions {
   isPreviewMode?: boolean;
   service?: ComposeEmailService;
+  preferredSenderEmail?: string;
 }
 
 export function useComposeEmail({
   isPreviewMode = false,
   service,
+  preferredSenderEmail,
 }: UseComposeEmailOptions = {}) {
   const resolvedService = useMemo<ComposeEmailService>(() => {
     if (service) return service;
@@ -183,8 +220,15 @@ export function useComposeEmail({
       .then((loadedSenders: EmailSender[]) => {
         if (!isActive) return;
         setSenders(loadedSenders);
+        const preferredEmail = preferredSenderEmail?.trim().toLowerCase();
         const firstActive =
-          loadedSenders.find((s: EmailSender) => s.status === 'active') ?? loadedSenders[0];
+          loadedSenders.find(
+            (sender: EmailSender) =>
+              sender.status === 'active' &&
+              sender.email.trim().toLowerCase() === preferredEmail
+          ) ??
+          loadedSenders.find((sender: EmailSender) => sender.status === 'active') ??
+          loadedSenders[0];
         if (firstActive) {
           setSelectedSenderId(firstActive.id);
         }
@@ -201,14 +245,17 @@ export function useComposeEmail({
       isActive = false;
       controller.abort();
     };
-  }, [resolvedService]);
+  }, [preferredSenderEmail, resolvedService]);
 
   const addRecipients = useCallback((added: Recipient[]) => {
     setRecipients((prev) => {
       const existing = new Set(prev.map((r) => r.email.toLowerCase()));
-      const uniqueNew = added.filter(
-        (item) => !existing.has(item.email.toLowerCase())
-      );
+      const uniqueNew = added.filter((item) => {
+        const email = item.email.toLowerCase();
+        if (existing.has(email)) return false;
+        existing.add(email);
+        return true;
+      });
       return uniqueNew.length > 0 ? [...prev, ...uniqueNew] : prev;
     });
   }, []);
@@ -377,22 +424,15 @@ export function useComposeEmail({
     setIsSubmitting(true);
 
     try {
-      const uploadedAttachments =
-        attachments.length > 0
-          ? await resolvedService.uploadAttachments(
-              attachments.map((item) => item.file)
-            )
-          : [];
-
       const basePayload = {
         senderId: selectedSenderId,
         recipients: recipients.map((r) => r.email),
         subject: subject.trim(),
         bodyHtml,
-        bodyJson,
+        bodyText: htmlToPlainText(bodyHtml),
         delayBetweenEmails: parsedDelay,
         hourlyLimit: parsedHourlyLimit,
-        attachments: uploadedAttachments,
+        attachments: attachments.map((item) => item.file),
       };
 
       const result = scheduledAt

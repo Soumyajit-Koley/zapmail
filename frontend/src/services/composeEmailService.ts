@@ -7,7 +7,6 @@ import type {
   EmailSender,
   ScheduleEmailPayload,
   SendEmailPayload,
-  UploadedAttachmentRef,
 } from '@/types/compose';
 import { authService } from '@/services/authService';
 
@@ -23,17 +22,14 @@ export type { ComposeEmailService };
  * 1. GET  /api/v1/senders        -> { success: true, data: Sender[] }
  * 2. POST /api/v1/senders        -> { success: true, data: Sender }
  * 3. POST /api/v1/senders/demo   -> { success: true, data: DemoSender } (development only)
- * 4. POST /api/attachments       -> { attachments: UploadedAttachmentRef[] } (multipart/form-data)
- * 5. POST /api/emails/send       -> ComposeSubmissionResponse
- * 6. POST /api/emails/schedule   -> ComposeSubmissionResponse
+ * 4. POST /api/v1/attachments/upload -> { success: true, data: { attachments } }
+ * 5. POST /api/v1/campaigns/schedule -> persistent, idempotent BullMQ scheduling
  */
 export const COMPOSE_ENDPOINTS = {
   senders: '/api/v1/senders',
   createSender: '/api/v1/senders',
   createDemoSender: '/api/v1/senders/demo',
-  uploadAttachments: '/api/attachments',
-  sendImmediate: '/api/emails/send',
-  scheduleEmail: '/api/emails/schedule',
+  scheduleCampaign: '/api/v1/campaigns/schedule',
 } as const;
 
 export class ComposeServiceError extends Error {
@@ -136,6 +132,127 @@ function mapSender(value: unknown): EmailSender | null {
 }
 
 export function createComposeEmailService(): ComposeEmailService {
+  let pendingSubmission: {
+    fingerprint: string;
+    idempotencyKey: string;
+    startAt: string;
+  } | null = null;
+
+  const submitCampaign = async (
+    payload: SendEmailPayload,
+    scheduledAt?: string,
+    signal?: AbortSignal
+  ): Promise<ComposeSubmissionResponse> => {
+    const csrfToken = authService.getCsrfToken();
+    if (!csrfToken) {
+      throw new ComposeServiceError(
+        'REQUEST_FAILED',
+        'Your session needs to be verified before sending or scheduling email. Please sign in again.'
+      );
+    }
+
+    const fingerprint = JSON.stringify({
+      senderId: payload.senderId,
+      recipients: payload.recipients,
+      subject: payload.subject,
+      bodyHtml: payload.bodyHtml,
+      bodyText: payload.bodyText,
+      delayBetweenEmails: payload.delayBetweenEmails,
+      hourlyLimit: payload.hourlyLimit,
+      scheduledAt: scheduledAt ?? null,
+      attachments: payload.attachments.map((file) => ({
+        name: file.name,
+        size: file.size,
+        type: file.type,
+        lastModified: file.lastModified,
+      })),
+    });
+
+    if (pendingSubmission?.fingerprint !== fingerprint) {
+      pendingSubmission = {
+        fingerprint,
+        idempotencyKey: crypto.randomUUID(),
+        startAt: scheduledAt ?? new Date().toISOString(),
+      };
+    }
+
+    const submission = pendingSubmission;
+    const startAt = scheduledAt ?? submission.startAt;
+    const formData = new FormData();
+    formData.set('senderId', payload.senderId);
+    formData.set('recipients', JSON.stringify(payload.recipients));
+    formData.set('subject', payload.subject);
+    formData.set('bodyHtml', payload.bodyHtml);
+    formData.set('bodyText', payload.bodyText);
+    formData.set(
+      'delayBetweenEmailsMs',
+      String(Math.max(0, Math.round(payload.delayBetweenEmails * 1000)))
+    );
+    formData.set('startAt', startAt);
+    if (payload.hourlyLimit > 0) {
+      formData.set('hourlyLimit', String(payload.hourlyLimit));
+    }
+    for (const file of payload.attachments) {
+      formData.append('attachments', file, file.name);
+    }
+
+    const baseUrl = requireBaseUrl();
+    let response: Response;
+    try {
+      response = await fetch(`${baseUrl}${COMPOSE_ENDPOINTS.scheduleCampaign}`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          Accept: 'application/json',
+          'Idempotency-Key': submission.idempotencyKey,
+          'X-CSRF-Token': csrfToken,
+        },
+        body: formData,
+        signal,
+      });
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      throw new ComposeServiceError(
+        'NETWORK_ERROR',
+        'Unable to reach the email scheduler. Please try again.'
+      );
+    }
+
+    if (!response.ok) {
+      const message = await parseErrorMessage(
+        response,
+        'Failed to queue email for delivery.'
+      );
+      throw new ComposeServiceError('REQUEST_FAILED', message);
+    }
+
+    const result = (await response.json()) as {
+      success?: unknown;
+      data?: { campaignId?: unknown; scheduledCount?: unknown };
+    };
+    if (
+      result.success !== true ||
+      typeof result.data?.campaignId !== 'string' ||
+      typeof result.data.scheduledCount !== 'number'
+    ) {
+      throw new ComposeServiceError(
+        'INVALID_RESPONSE',
+        'Server returned an invalid campaign scheduling response.'
+      );
+    }
+
+    if (pendingSubmission?.idempotencyKey === submission.idempotencyKey) {
+      pendingSubmission = null;
+    }
+
+    return {
+      id: result.data.campaignId,
+      status: scheduledAt ? 'scheduled' : 'queued',
+      scheduledAt: startAt,
+      recipientCount: result.data.scheduledCount,
+    };
+  };
+
   return {
     async fetchSenders(signal?: AbortSignal): Promise<EmailSender[]> {
       const baseUrl = requireBaseUrl();
@@ -303,130 +420,18 @@ export function createComposeEmailService(): ComposeEmailService {
       return sender;
     },
 
-    async uploadAttachments(
-      files: readonly File[],
-      signal?: AbortSignal
-    ): Promise<UploadedAttachmentRef[]> {
-      if (files.length === 0) return [];
-      const baseUrl = requireBaseUrl();
-
-      const formData = new FormData();
-      for (const file of files) {
-        formData.append('files', file, file.name);
-      }
-
-      let response: Response;
-      try {
-        response = await fetch(
-          `${baseUrl}${COMPOSE_ENDPOINTS.uploadAttachments}`,
-          {
-            method: 'POST',
-            credentials: 'include',
-            body: formData,
-            signal,
-          }
-        );
-      } catch (err) {
-        if (signal?.aborted) throw err;
-        throw new ComposeServiceError(
-          'NETWORK_ERROR',
-          'Unable to upload attachments to the server.'
-        );
-      }
-
-      if (!response.ok) {
-        const message = await parseErrorMessage(
-          response,
-          'Attachment upload failed.'
-        );
-        throw new ComposeServiceError('UPLOAD_FAILED', message);
-      }
-
-      const payload = (await response.json()) as {
-        attachments?: UploadedAttachmentRef[];
-      };
-      if (!Array.isArray(payload.attachments)) {
-        throw new ComposeServiceError(
-          'INVALID_RESPONSE',
-          'Server returned an invalid attachment upload response.'
-        );
-      }
-
-      return payload.attachments;
-    },
-
     async sendImmediateEmail(
       payload: SendEmailPayload,
       signal?: AbortSignal
     ): Promise<ComposeSubmissionResponse> {
-      const baseUrl = requireBaseUrl();
-
-      let response: Response;
-      try {
-        response = await fetch(`${baseUrl}${COMPOSE_ENDPOINTS.sendImmediate}`, {
-          method: 'POST',
-          credentials: 'include',
-          headers: {
-            'Content-Type': 'application/json',
-            Accept: 'application/json',
-          },
-          body: JSON.stringify(payload),
-          signal,
-        });
-      } catch (err) {
-        if (signal?.aborted) throw err;
-        throw new ComposeServiceError(
-          'NETWORK_ERROR',
-          'Unable to reach the email server. Please try again.'
-        );
-      }
-
-      if (!response.ok) {
-        const message = await parseErrorMessage(
-          response,
-          'Failed to send email.'
-        );
-        throw new ComposeServiceError('REQUEST_FAILED', message);
-      }
-
-      return (await response.json()) as ComposeSubmissionResponse;
+      return submitCampaign(payload, undefined, signal);
     },
 
     async scheduleEmail(
       payload: ScheduleEmailPayload,
       signal?: AbortSignal
     ): Promise<ComposeSubmissionResponse> {
-      const baseUrl = requireBaseUrl();
-
-      let response: Response;
-      try {
-        response = await fetch(`${baseUrl}${COMPOSE_ENDPOINTS.scheduleEmail}`, {
-          method: 'POST',
-          credentials: 'include',
-          headers: {
-            'Content-Type': 'application/json',
-            Accept: 'application/json',
-          },
-          body: JSON.stringify(payload),
-          signal,
-        });
-      } catch (err) {
-        if (signal?.aborted) throw err;
-        throw new ComposeServiceError(
-          'NETWORK_ERROR',
-          'Unable to reach the scheduling server. Please try again.'
-        );
-      }
-
-      if (!response.ok) {
-        const message = await parseErrorMessage(
-          response,
-          'Failed to schedule email.'
-        );
-        throw new ComposeServiceError('REQUEST_FAILED', message);
-      }
-
-      return (await response.json()) as ComposeSubmissionResponse;
+      return submitCampaign(payload, payload.scheduledAt, signal);
     },
   };
 }
