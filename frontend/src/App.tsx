@@ -8,6 +8,7 @@ import { EmailDetailPage } from '@/pages/EmailDetailPage';
 import { LoginPage } from '@/pages/LoginPage';
 import { ScheduledEmailsPage } from '@/pages/ScheduledEmailsPage';
 import { SentEmailsPage } from '@/pages/SentEmailsPage';
+import { SlackIntegrationsPage } from '@/pages/SlackIntegrationsPage';
 
 export function App() {
   return (
@@ -29,6 +30,7 @@ export function App() {
             <Route path="scheduled" element={<ScheduledEmailsPage />} />
             <Route path="sent" element={<SentEmailsPage />} />
             <Route path="archive" element={<ArchivedEmailsPage />} />
+            <Route path="settings/integrations" element={<SlackIntegrationsPage />} />
           </Route>
 
           <Route
@@ -65,6 +67,7 @@ export function App() {
                 <Route path="scheduled" element={<ScheduledEmailsPage />} />
                 <Route path="sent" element={<SentEmailsPage />} />
                 <Route path="archive" element={<ArchivedEmailsPage />} />
+                <Route path="settings/integrations" element={<SlackIntegrationsPage />} />
               </Route>
 
               <Route

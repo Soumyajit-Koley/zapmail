@@ -4,14 +4,21 @@ export type ScheduledEmailStatus =
   | 'sending'
   | 'sent'
   | 'failed'
+  | 'delivery_unknown'
   | 'cancelled';
 
 export interface ScheduledEmail {
   id: string;
+  sender?: {
+    id: string;
+    name: string;
+    email: string;
+  };
   recipientEmail: string;
   subject: string;
   bodyPreview?: string;
   scheduledAt: string; // ISO 8601 timestamp
+  sentAt?: string | null;
   status: ScheduledEmailStatus;
   isStarred?: boolean;
 }
@@ -37,4 +44,5 @@ export interface ScheduledEmailService {
     params?: ScheduledEmailQueryParams,
     signal?: AbortSignal
   ): Promise<ScheduledEmail[]>;
+  getEmailCount(signal?: AbortSignal): Promise<number>;
 }

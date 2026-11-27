@@ -64,15 +64,23 @@ export interface ComposeFormErrors {
   schedule?: string;
 }
 
+export interface UploadedAttachmentRef {
+  id: string;
+  name: string;
+  size: number;
+  type: string;
+  url?: string;
+}
+
 export interface SendEmailPayload {
   senderId: string;
   recipients: string[];
   subject: string;
   bodyHtml: string;
-  bodyText: string;
+  bodyJson: Record<string, unknown>;
   delayBetweenEmails: number;
   hourlyLimit: number;
-  attachments: File[];
+  attachments: UploadedAttachmentRef[];
 }
 
 export interface ScheduleEmailPayload extends SendEmailPayload {
@@ -81,7 +89,7 @@ export interface ScheduleEmailPayload extends SendEmailPayload {
 
 export interface ComposeSubmissionResponse {
   id: string;
-  status: 'queued' | 'scheduled';
+  status: 'sent' | 'scheduled';
   scheduledAt?: string;
   recipientCount: number;
 }
@@ -103,6 +111,10 @@ export interface ComposeEmailService {
   fetchSenders(signal?: AbortSignal): Promise<EmailSender[]>;
   createSender(input: CreateEmailSenderInput): Promise<EmailSender>;
   createDemoSender(input: CreateDemoSenderInput): Promise<EmailSender>;
+  uploadAttachments(
+    files: readonly File[],
+    signal?: AbortSignal
+  ): Promise<UploadedAttachmentRef[]>;
   sendImmediateEmail(
     payload: SendEmailPayload,
     signal?: AbortSignal

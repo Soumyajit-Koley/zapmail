@@ -3,7 +3,7 @@ import request from 'supertest';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { sha256Hex } from '../src/utils/crypto';
 
-const mockResolveSessionContext = vi.fn();
+const mockResolveSessionContext = vi.hoisted(() => vi.fn());
 vi.mock('../src/modules/auth/session.service', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/modules/auth/session.service')>();
   return {
@@ -12,7 +12,7 @@ vi.mock('../src/modules/auth/session.service', async (importOriginal) => {
   };
 });
 
-const prismaMock = {
+const prismaMock = vi.hoisted(() => ({
   emailMessage: {
     count: vi.fn(),
     findMany: vi.fn(),
@@ -24,14 +24,14 @@ const prismaMock = {
     findMany: vi.fn(),
     findUnique: vi.fn(),
   },
-};
+}));
 
 vi.mock('../src/database', () => ({
   prisma: prismaMock,
   withTenantTransaction: vi.fn(),
 }));
 
-const mockSearchTenantEmails = vi.fn();
+const mockSearchTenantEmails = vi.hoisted(() => vi.fn());
 vi.mock('../src/modules/search', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/modules/search')>();
   return {
@@ -170,6 +170,19 @@ describe('Bull Board Access Control & Email/Campaign Dashboard APIs', () => {
     expect(res.body.data.items[0].sender.email).toBe('sales@ethereal.email');
     expect(res.body.data.items[0].attachmentCount).toBe(1);
     expect(res.body.data.items[0].attachments[0].name).toBe('brochure.pdf');
+    expect(prismaMock.emailMessage.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: {
+          AND: expect.arrayContaining([
+            {
+              status: {
+                in: [EmailStatus.SCHEDULED, EmailStatus.QUEUED],
+              },
+            },
+          ]),
+        },
+      }),
+    );
   });
 
   it('GET /api/v1/emails/sent delegates search query to Elasticsearch and hydrates from PostgreSQL', async () => {
@@ -194,6 +207,12 @@ describe('Bull Board Access Control & Email/Campaign Dashboard APIs', () => {
     expect(res.status).toBe(200);
     expect(res.headers['x-query-engine']).toBe('elasticsearch');
     expect(mockSearchTenantEmails).toHaveBeenCalledTimes(1);
+    expect(mockSearchTenantEmails).toHaveBeenCalledWith(
+      tenantId,
+      expect.objectContaining({
+        statuses: expect.arrayContaining([EmailStatus.SENDING]),
+      }),
+    );
     expect(res.body.data.items[0].status).toBe('sent');
   });
 
@@ -248,7 +267,21 @@ describe('Bull Board Access Control & Email/Campaign Dashboard APIs', () => {
     mockResolveSessionContext.mockResolvedValueOnce(makeAuth(TenantRole.OWNER));
     prismaMock.emailCampaign.findUnique
       .mockResolvedValueOnce({ id: campaignId, createdByUserId: '22222222-2222-4222-8222-222222222222' })
-      .mockResolvedValueOnce(sampleDbEmailRow.campaign);
+      .mockResolvedValueOnce({
+        id: campaignId,
+        subject: sampleDbEmailRow.campaign.subject,
+        bodyHtml: sampleDbEmailRow.bodyHtml,
+        bodyText: sampleDbEmailRow.bodyText,
+        startAt: sampleDbEmailRow.campaign.startAt,
+        delayBetweenEmailsMs: sampleDbEmailRow.campaign.delayBetweenEmailsMs,
+        hourlyLimit: sampleDbEmailRow.campaign.hourlyLimit,
+        totalRecipients: sampleDbEmailRow.campaign.totalRecipients,
+        status: sampleDbEmailRow.campaign.status,
+        createdAt: sampleDbEmailRow.createdAt,
+        updatedAt: sampleDbEmailRow.updatedAt,
+        sender: sampleDbEmailRow.sender,
+        attachments: sampleDbEmailRow.campaign.attachments,
+      });
     prismaMock.emailMessage.groupBy.mockResolvedValueOnce([
       { campaignId, status: EmailStatus.QUEUED, _count: { _all: 1 } },
     ]);

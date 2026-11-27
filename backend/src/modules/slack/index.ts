@@ -1,6 +1,7 @@
 export { slackRouter } from './slack.routes';
 export {
   completeSlackOAuthCallback,
+  consumeSlackOAuthState,
   createSlackAuthorizationRequest,
   disconnectTenantSlack,
   getTenantSlackStatus,

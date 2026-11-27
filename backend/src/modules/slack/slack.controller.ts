@@ -6,10 +6,10 @@ import { ApiError } from '../../utils/ApiError';
 import { sendSuccess } from '../../utils/response';
 import {
   completeSlackOAuthCallback,
+  consumeSlackOAuthState,
   createSlackAuthorizationRequest,
   disconnectTenantSlack,
   getTenantSlackStatus,
-  isSlackOAuthConfigured,
 } from './slackOAuth.service';
 
 function buildSlackOAuthCookieOptions(maxAgeMs?: number): CookieOptions {
@@ -56,38 +56,73 @@ export async function slackCallbackController(req: Request, res: Response): Prom
   res.clearCookie(env.SLACK_OAUTH_TX_COOKIE_NAME, buildSlackOAuthCookieOptions());
 
   if (oauthError) {
-    logger.warn({ oauthError, requestId: req.requestId }, 'Slack OAuth returned error');
-    const failUrl = new URL('/settings', env.FRONTEND_URL);
+    let returnTo = '/dashboard/settings/integrations';
+    let stateValidated = false;
+    if (state && txBindingCookie) {
+      try {
+        const stored = await consumeSlackOAuthState({ state, txBindingCookie });
+        returnTo = stored.returnTo;
+        stateValidated = true;
+      } catch (stateError) {
+        logger.warn(
+          { errorType: stateError instanceof Error ? stateError.name : 'UnknownError', requestId: req.requestId },
+          'Slack OAuth denial callback failed state/browser validation',
+        );
+      }
+    }
+
+    const reason = !stateValidated
+      ? 'invalid_state'
+      : oauthError === 'access_denied'
+        ? 'access_denied'
+        : 'oauth_failed';
+    logger.warn(
+      { requestId: req.requestId, errorCode: reason },
+      'Slack OAuth authorization was not completed',
+    );
+    const failUrl = new URL(returnTo, env.FRONTEND_URL);
     failUrl.searchParams.set('slack', 'error');
-    failUrl.searchParams.set('reason', oauthError);
+    failUrl.searchParams.set('reason', reason);
     res.redirect(302, failUrl.toString());
     return;
   }
 
   if (!code || !state) {
-    throw ApiError.badRequest('Missing required Slack OAuth code or state parameter');
+    const failUrl = new URL('/dashboard/settings/integrations', env.FRONTEND_URL);
+    failUrl.searchParams.set('slack', 'error');
+    failUrl.searchParams.set('reason', 'invalid_callback');
+    res.redirect(302, failUrl.toString());
+    return;
   }
 
-  const { connection, returnTo } = await completeSlackOAuthCallback({
-    code,
-    state,
-    txBindingCookie,
-  });
+  try {
+    const { connection, returnTo } = await completeSlackOAuthCallback({
+      code,
+      state,
+      txBindingCookie,
+    });
 
-  const redirectTarget = new URL(returnTo, env.FRONTEND_URL);
-  redirectTarget.searchParams.set('slack', 'connected');
-  redirectTarget.searchParams.set('workspace', connection.workspaceName);
-  res.redirect(302, redirectTarget.toString());
+    const redirectTarget = new URL(returnTo, env.FRONTEND_URL);
+    redirectTarget.searchParams.set('slack', 'connected');
+    redirectTarget.searchParams.set('workspace', connection.workspaceName);
+    res.redirect(302, redirectTarget.toString());
+  } catch (error) {
+    logger.warn(
+      { errorType: error instanceof Error ? error.name : 'UnknownError', requestId: req.requestId },
+      'Slack OAuth callback could not complete; redirecting to integration settings',
+    );
+    const failUrl = new URL('/dashboard/settings/integrations', env.FRONTEND_URL);
+    failUrl.searchParams.set('slack', 'error');
+    failUrl.searchParams.set('reason', 'oauth_failed');
+    res.redirect(302, failUrl.toString());
+  }
 }
 
 export async function getSlackStatusController(req: Request, res: Response): Promise<void> {
   const tenantId = getAuthenticatedTenantId(req);
   const status = await getTenantSlackStatus(tenantId);
 
-  sendSuccess(req, res, {
-    ...status,
-    oauthConfigured: isSlackOAuthConfigured(),
-  });
+  sendSuccess(req, res, status);
 }
 
 export async function disconnectSlackController(req: Request, res: Response): Promise<void> {

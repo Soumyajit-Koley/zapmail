@@ -60,10 +60,12 @@ export interface SlackRateLimitNotificationJobPayload {
   windowStart: string;
   windowEnd: string;
   deferredUntil: string;
+  pendingEmailCount: number;
 }
 
 export interface SlackWebhookDeliveryResult {
-  outcome: 'sent' | 'skipped_not_connected' | 'revoked_credentials';
+  outcome: 'sent' | 'skipped_not_connected' | 'revoked_credentials' | 'unknown' | 'already_processed' | 'in_progress';
+  retryAfterMs?: number;
   rateLimitEventId: string;
   workspaceId?: string;
   channelName?: string | null;

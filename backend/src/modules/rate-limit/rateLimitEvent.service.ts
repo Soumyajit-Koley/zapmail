@@ -1,4 +1,5 @@
 import {
+  EmailStatus,
   OutboxEventStatus,
   Prisma,
   RateLimitType,
@@ -62,8 +63,18 @@ export async function recordRateLimitQuotaReachedEvent(params: {
   const deferredUntil = new Date(decision.retryAtMs);
 
   let createdId: string;
+  let pendingEmailCount = 0;
   try {
     const created = await withTenantTransaction(params.tenantId, async (tx) => {
+      const pendingEmailCount = await tx.emailMessage.count({
+        where: {
+          tenantId: params.tenantId,
+          senderId: params.senderId,
+          status: { in: [EmailStatus.SCHEDULED, EmailStatus.QUEUED] },
+          scheduledAt: { lte: windowEnd },
+        },
+      });
+
       const rateLimitEvent = await tx.rateLimitEvent.create({
         data: {
           tenantId: params.tenantId,
@@ -76,6 +87,7 @@ export async function recordRateLimitQuotaReachedEvent(params: {
           currentCount: decision.currentCount,
           limitValue: decision.limitValue,
           deferredUntil,
+          pendingEmailCount,
           workerId: params.workerId,
           slackNotificationStatus:
             limitType === RateLimitType.SENDER_HOURLY_LIMIT
@@ -103,6 +115,7 @@ export async function recordRateLimitQuotaReachedEvent(params: {
               limitType: 'SENDER_HOURLY_LIMIT',
               currentCount: decision.currentCount,
               limitValue: decision.limitValue,
+              pendingEmailCount,
               windowStart: windowStart.toISOString(),
               windowEnd: windowEnd.toISOString(),
               deferredUntil: deferredUntil.toISOString(),
@@ -116,22 +129,42 @@ export async function recordRateLimitQuotaReachedEvent(params: {
         await tx.$executeRaw`SELECT pg_notify(${OUTBOX_NOTIFY_CHANNEL}, ${outboxEvent.id})`;
       }
 
-      return rateLimitEvent;
+      return { id: rateLimitEvent.id, pendingEmailCount };
     });
     createdId = created.id;
+    pendingEmailCount = created.pendingEmailCount;
   } catch (error) {
-    // PostgreSQL partial unique index prevents duplicates even if Redis restarted mid-window
+    // A P2002 is treated as an expected replay only when the durable
+    // RateLimitEvent for this exact sender/window/type already exists. Other
+    // uniqueness failures (including the Slack outbox insert) must propagate so
+    // the caller can roll back the Redis notification marker and retry.
     if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
-      logger.debug(
-        {
-          tenantId: params.tenantId,
-          senderId: params.senderId,
-          limitType,
-          windowStart: windowStart.toISOString(),
-        },
-        'Suppressed duplicate rate-limit event for sender hourly window',
+      const existingEvent = await withTenantTransaction(params.tenantId, (tx) =>
+        tx.rateLimitEvent.findFirst({
+          where: {
+            tenantId: params.tenantId,
+            senderId: params.senderId,
+            limitType,
+            windowStart,
+            ...(limitType === RateLimitType.CAMPAIGN_HOURLY_LIMIT
+              ? { campaignId: params.campaignId }
+              : {}),
+          },
+          select: { id: true },
+        }),
       );
-      return { recorded: false };
+      if (existingEvent) {
+        logger.debug(
+          {
+            tenantId: params.tenantId,
+            senderId: params.senderId,
+            limitType,
+            windowStart: windowStart.toISOString(),
+          },
+          'Suppressed duplicate rate-limit event for sender hourly window',
+        );
+        return { recorded: false };
+      }
     }
     throw error;
   }
@@ -151,6 +184,7 @@ export async function recordRateLimitQuotaReachedEvent(params: {
     windowEnd,
     currentCount: decision.currentCount,
     limitValue: decision.limitValue,
+    pendingEmailCount,
     deferredUntil,
     workerId: params.workerId,
   };
@@ -168,6 +202,7 @@ export async function recordRateLimitQuotaReachedEvent(params: {
       windowStart: windowStart.toISOString(),
       windowEnd: windowEnd.toISOString(),
       deferredUntil: deferredUntil.toISOString(),
+      pendingEmailCount: payload.pendingEmailCount,
       workerId: payload.workerId,
     },
     'Rate-limit quota reached for hourly window; subsequent sends deferred to next window',

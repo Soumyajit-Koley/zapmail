@@ -7,7 +7,11 @@ import {
   createBullMQHealthClient,
 } from './modules/queue';
 import { senderTransportPool } from './modules/senders';
-import { initializeWorkers, type WorkerRuntimeHandle } from './modules/workers';
+import {
+  EMAIL_WORKER_INSTANCE_ID,
+  initializeWorkers,
+  type WorkerRuntimeHandle,
+} from './modules/workers';
 
 const bullmqRedis = createBullMQHealthClient();
 let workerHandle: WorkerRuntimeHandle | null = null;
@@ -17,7 +21,7 @@ async function shutdown(signal: string, exitCode = 0): Promise<void> {
   if (isShuttingDown) return;
   isShuttingDown = true;
 
-  logger.info({ signal, workerId: env.WORKER_ID }, 'Worker graceful shutdown initiated');
+  logger.info({ signal, workerId: EMAIL_WORKER_INSTANCE_ID }, 'Worker graceful shutdown initiated');
 
   const forceExitTimer = setTimeout(() => {
     logger.fatal('Forced worker exit after shutdown timeout');
@@ -37,7 +41,7 @@ async function shutdown(signal: string, exitCode = 0): Promise<void> {
     }
 
     await disconnectDatabase();
-    logger.info({ workerId: env.WORKER_ID }, 'Worker shutdown complete');
+    logger.info({ workerId: EMAIL_WORKER_INSTANCE_ID }, 'Worker shutdown complete');
     process.exit(exitCode);
   } catch (error) {
     logger.error({ err: error }, 'Error during worker shutdown');
@@ -65,7 +69,7 @@ async function bootstrapWorker(): Promise<void> {
 
   bullmqRedis.on('reconnecting', (delayMs: number) => {
     logger.warn(
-      { workerId: env.WORKER_ID, reconnectDelayMs: delayMs },
+      { workerId: EMAIL_WORKER_INSTANCE_ID, reconnectDelayMs: delayMs },
       'Worker Redis reconnecting',
     );
   });
@@ -73,7 +77,7 @@ async function bootstrapWorker(): Promise<void> {
   logger.info(
     {
       processType: 'worker',
-      workerId: env.WORKER_ID,
+      workerId: EMAIL_WORKER_INSTANCE_ID,
       concurrency: env.WORKER_CONCURRENCY,
       bullmqPrefix: env.BULLMQ_PREFIX,
       redisHost:

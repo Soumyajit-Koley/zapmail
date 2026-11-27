@@ -1,6 +1,6 @@
 import { memo } from 'react';
 import { NavLink } from 'react-router-dom';
-import { Archive, Clock, Send } from 'lucide-react';
+import { Archive, Clock, Send, Settings } from 'lucide-react';
 import { cn } from '@/utils/cn';
 import type { DashboardCounts, DashboardTabKey } from '@/types/dashboard';
 
@@ -20,6 +20,7 @@ const NAV_ITEMS: readonly NavDefinition[] = [
   { key: 'scheduled', label: 'Scheduled', segment: 'scheduled' },
   { key: 'sent', label: 'Sent', segment: 'sent' },
   { key: 'archive', label: 'Archive', segment: 'archive' },
+  { key: 'settings', label: 'Integrations', segment: 'settings/integrations' },
 ] as const;
 
 function renderNavIcon(key: DashboardTabKey, isActive: boolean) {
@@ -40,7 +41,10 @@ function renderNavIcon(key: DashboardTabKey, isActive: boolean) {
   if (key === 'sent') {
     return <Send {...iconProps} />;
   }
-  return <Archive {...iconProps} />;
+  if (key === 'archive') {
+    return <Archive {...iconProps} />;
+  }
+  return <Settings {...iconProps} />;
 }
 
 export const SidebarNav = memo(function SidebarNav({

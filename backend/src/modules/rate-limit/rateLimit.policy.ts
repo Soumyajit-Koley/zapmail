@@ -2,15 +2,10 @@ import { env } from '../../config/env';
 import type { EffectiveRateLimitPolicy } from './rateLimit.types';
 
 /**
- * Resolves the authoritative runtime rate-limit policy by combining:
- * 1. Platform-level ceiling (MAX_EMAILS_PER_HOUR_PER_SENDER)
- * 2. Sender-level hourly quota & minimum spacing
- * 3. Campaign-level hourly quota & inter-send delay
- * 4. Platform-level minimum delay floor (MIN_DELAY_BETWEEN_SENDS_MS)
- *
- * Guarantees:
- *   effectiveCampaignHourlyLimit <= effectiveSenderHourlyLimit <= MAX_EMAILS_PER_HOUR_PER_SENDER
- *   effectiveSpacingMs >= MIN_DELAY_BETWEEN_SENDS_MS
+ * Resolves effective per-sender/per-campaign policy.
+ * Campaign quota cannot exceed sender quota, sender quota cannot exceed the
+ * platform ceiling, and the effective sender spacing cannot be below the
+ * platform minimum send interval.
  */
 export function resolveEffectiveRateLimitPolicy(params: {
   senderHourlyLimit?: number | null;
@@ -46,5 +41,6 @@ export function resolveEffectiveRateLimitPolicy(params: {
     effectiveSenderHourlyLimit,
     effectiveCampaignHourlyLimit,
     effectiveSpacingMs,
+    rateLimitWindowMs: env.RATE_LIMIT_WINDOW_MS,
   };
 }

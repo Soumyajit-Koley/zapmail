@@ -75,14 +75,20 @@ function normalizeDetailStatus(
   status: ScheduledEmail['status']
 ): EmailDetailStatus {
   if (status === 'sent') return 'sent';
-  if (status === 'failed' || status === 'cancelled') return 'failed';
+  if (
+    status === 'failed' ||
+    status === 'delivery_unknown' ||
+    status === 'cancelled'
+  ) {
+    return 'failed';
+  }
   return 'scheduled';
 }
 
 /**
  * Maps a selected ScheduledEmail list item into an EmailDetail payload
- * using only actual fields present on the selected record (never fabricates
- * sender names, timestamps, or attachments).
+ * using actual mailbox fields when available; current-user details are only
+ * used as a fallback for development fixtures that have no sender record.
  */
 export function mapScheduledEmailToDetail(
   item: ScheduledEmail,
@@ -99,10 +105,15 @@ export function mapScheduledEmailToDetail(
   return {
     id: item.id,
     sender: {
-      id: currentUser?.id,
-      name: currentUser?.name?.trim() || currentUser?.email || 'Sender',
-      email: currentUser?.email || '',
-      avatar: currentUser?.avatar ?? null,
+      id: item.sender?.id ?? currentUser?.id,
+      name:
+        item.sender?.name.trim() ||
+        item.sender?.email ||
+        currentUser?.name?.trim() ||
+        currentUser?.email ||
+        'Sender',
+      email: item.sender?.email || currentUser?.email || '',
+      avatar: item.sender ? null : currentUser?.avatar ?? null,
     },
     recipients: [
       {
@@ -113,7 +124,7 @@ export function mapScheduledEmailToDetail(
     subject: item.subject,
     bodyHtml: previewText ? `<p>${escapeHtmlText(previewText)}</p>` : '',
     status: normalizedStatus,
-    sentAt: null,
+    sentAt: item.sentAt ?? null,
     scheduledAt: item.scheduledAt || null,
     attachments: [],
     isStarred: Boolean(item.isStarred),

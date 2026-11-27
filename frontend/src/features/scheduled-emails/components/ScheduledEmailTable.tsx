@@ -14,6 +14,7 @@ import type { ScheduledEmail } from '@/types/email';
 
 export interface ScheduledEmailTableProps {
   emails: readonly ScheduledEmail[];
+  mailbox?: 'scheduled' | 'sent';
   onSelectEmail?: (email: ScheduledEmail) => void;
   onToggleStar?: (emailId: string) => void;
   className?: string;
@@ -21,6 +22,7 @@ export interface ScheduledEmailTableProps {
 
 export const ScheduledEmailTable = memo(function ScheduledEmailTable({
   emails,
+  mailbox = 'scheduled',
   onSelectEmail,
   onToggleStar,
   className,
@@ -37,7 +39,9 @@ export const ScheduledEmailTable = memo(function ScheduledEmailTable({
           <tr>
             <TableHeaderCell scope="col">Recipient Email</TableHeaderCell>
             <TableHeaderCell scope="col">
-              Scheduled Date, Time and Status
+              {mailbox === 'sent'
+                ? 'Sent Date, Time and Status'
+                : 'Scheduled Date, Time and Status'}
             </TableHeaderCell>
             <TableHeaderCell scope="col">Subject</TableHeaderCell>
             <TableHeaderCell scope="col">Star</TableHeaderCell>
@@ -64,11 +68,12 @@ export const ScheduledEmailTable = memo(function ScheduledEmailTable({
                   </span>
                 </TableCell>
 
-                {/* Column 2: Scheduled Date/Time & Status Badge */}
+                {/* Column 2: Mailbox date/time & status badge */}
                 <TableCell className="w-[172px] px-2">
                   <EmailStatus
                     status={email.status}
                     scheduledAt={email.scheduledAt}
+                    sentAt={email.sentAt}
                   />
                 </TableCell>
 

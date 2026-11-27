@@ -4,10 +4,10 @@ import { z } from 'zod';
 export const SCHEDULED_EMAIL_STATUSES: EmailStatus[] = [
   EmailStatus.SCHEDULED,
   EmailStatus.QUEUED,
-  EmailStatus.SENDING,
 ];
 
 export const SENT_EMAIL_STATUSES: EmailStatus[] = [
+  EmailStatus.SENDING,
   EmailStatus.SENT,
   EmailStatus.FAILED,
   EmailStatus.DELIVERY_UNKNOWN,

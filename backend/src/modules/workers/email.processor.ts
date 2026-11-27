@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import {
   CampaignStatus,
   EmailAttemptStatus,
@@ -13,12 +14,16 @@ import { emitEmailSearchIndexOutboxInTx } from '../outbox';
 import type { EmailDispatchJobPayload } from '../queue';
 import {
   recordRateLimitQuotaReachedEvent,
+  rollbackRateLimitNotificationClaim,
+  commitEmailSendSlot,
   releaseEmailSendSlot,
   reserveEmailSendSlot,
   type ReserveSendSlotDecision,
 } from '../rate-limit';
 import {
   classifySmtpError,
+  classifySmtpRecipientResult,
+  extractSmtpResponseCode,
   getDecryptedSenderSmtpConfig,
   markSenderAuthError,
   senderTransportPool,
@@ -77,6 +82,15 @@ async function loadPreflightQuotaContext(tenantId: string, emailId: string) {
     select: {
       id: true,
       status: true,
+      scheduledAt: true,
+      rateLimitDeferredUntil: true,
+      lockedAt: true,
+      lockedByWorkerId: true,
+      attempts: {
+        take: 1,
+        orderBy: { attemptNumber: 'desc' },
+        select: { smtpStartedAt: true },
+      },
       messageId: true,
       etherealPreviewUrl: true,
       campaignId: true,
@@ -308,33 +322,166 @@ async function claimEmailForSending(
         };
       }
 
-      await resolveAmbiguousSendingStateInTx(tx, {
-        tenantId,
-        emailId: existing.id,
-        campaignId: existing.campaignId,
-        previousWorkerId: existing.lockedByWorkerId,
-        previousLockedAt: existing.lockedAt,
-        reason:
-          'Worker restarted or stalled while email was in SENDING state; delivery outcome unknown, refusing blind resend',
+      // Serialize stale-claim recovery with the SMTP-start marker transaction. The
+      // exact lease snapshot prevents a worker that refreshed its lease from being
+      // mistaken for the stale execution observed above.
+      const staleClaimLock = await tx.emailMessage.updateMany({
+        where: {
+          id: existing.id,
+          tenantId,
+          status: EmailStatus.SENDING,
+          lockedAt: existing.lockedAt,
+          lockedByWorkerId: existing.lockedByWorkerId,
+        },
+        data: { lockedAt: existing.lockedAt },
+      });
+      if (staleClaimLock.count !== 1) {
+        return {
+          kind: 'skip',
+          result: { outcome: 'skipped_locked', emailId },
+        };
+      }
+
+      const startedAttempt = await tx.emailAttempt.findFirst({
+        where: {
+          tenantId,
+          emailId: existing.id,
+          status: EmailAttemptStatus.STARTED,
+        },
+        orderBy: { attemptNumber: 'desc' },
+        select: { id: true, smtpStartedAt: true },
       });
 
-      logger.error(
-        {
+      if (startedAttempt?.smtpStartedAt) {
+        await resolveAmbiguousSendingStateInTx(tx, {
           tenantId,
-          emailId,
+          emailId: existing.id,
+          campaignId: existing.campaignId,
           previousWorkerId: existing.lockedByWorkerId,
           previousLockedAt: existing.lockedAt,
-        },
-        'Marked email as DELIVERY_UNKNOWN after mid-flight crash/stall ambiguity',
-      );
+          reason:
+            'Worker restarted or stalled after SMTP dispatch began; delivery outcome unknown, refusing blind resend',
+        });
 
-      return {
-        kind: 'skip',
-        result: { outcome: 'delivery_unknown', emailId },
-      };
+        logger.error(
+          {
+            tenantId,
+            emailId,
+            previousWorkerId: existing.lockedByWorkerId,
+            previousLockedAt: existing.lockedAt,
+          },
+          'Marked email as DELIVERY_UNKNOWN after SMTP dispatch may have started',
+        );
+
+        return {
+          kind: 'skip',
+          result: { outcome: 'delivery_unknown', emailId },
+        };
+      }
+
+      if (existing.attemptCount >= existing.maxAttempts) {
+        const recoveryReason =
+          'Worker stopped before SMTP dispatch began, but the configured attempt limit is exhausted';
+        if (startedAttempt) {
+          await tx.emailAttempt.updateMany({
+            where: {
+              id: startedAttempt.id,
+              tenantId,
+              emailId: existing.id,
+              status: EmailAttemptStatus.STARTED,
+              smtpStartedAt: null,
+            },
+            data: {
+              status: EmailAttemptStatus.FAILED,
+              completedAt: new Date(),
+              errorMessage: recoveryReason,
+            },
+          });
+        }
+        const failedUpdate = await tx.emailMessage.updateMany({
+          where: {
+            id: existing.id,
+            tenantId,
+            status: EmailStatus.SENDING,
+            lockedAt: existing.lockedAt,
+            lockedByWorkerId: existing.lockedByWorkerId,
+          },
+          data: {
+            status: EmailStatus.FAILED,
+            errorMessage: recoveryReason,
+            lockedAt: null,
+            lockedByWorkerId: null,
+            esVersion: { increment: 1 },
+          },
+        });
+        if (failedUpdate.count > 0) {
+          await emitEmailSearchIndexOutboxInTx(tx, {
+            tenantId,
+            aggregateId: existing.id,
+            emailIds: [existing.id],
+          });
+          await syncCampaignStatusInTx(tx, tenantId, existing.campaignId);
+        }
+        return {
+          kind: 'skip',
+          result: { outcome: 'skipped_terminal', emailId },
+        };
+      }
+
+      // No SMTP-start marker means the worker had not crossed the external side-effect
+      // boundary. The stale claim is safe to release and this job may claim a new attempt.
+      const recoveryReason = 'Worker stopped before SMTP dispatch began; safe to retry';
+      if (startedAttempt) {
+        await tx.emailAttempt.updateMany({
+          where: {
+            id: startedAttempt.id,
+            tenantId,
+            emailId: existing.id,
+            status: EmailAttemptStatus.STARTED,
+            smtpStartedAt: null,
+          },
+          data: {
+            status: EmailAttemptStatus.FAILED,
+            completedAt: new Date(),
+            errorMessage: recoveryReason,
+          },
+        });
+      }
+
+      const releasedClaim = await tx.emailMessage.updateMany({
+        where: {
+          id: existing.id,
+          tenantId,
+          status: EmailStatus.SENDING,
+          lockedAt: existing.lockedAt,
+          lockedByWorkerId: existing.lockedByWorkerId,
+        },
+        data: {
+          status: EmailStatus.QUEUED,
+          errorMessage: recoveryReason,
+          lockedAt: null,
+          lockedByWorkerId: null,
+          esVersion: { increment: 1 },
+        },
+      });
+
+      if (releasedClaim.count === 0) {
+        return {
+          kind: 'skip',
+          result: { outcome: 'skipped_locked', emailId },
+        };
+      }
+
+      logger.warn(
+        { tenantId, emailId, previousWorkerId: existing.lockedByWorkerId },
+        'Recovered a stale SENDING claim because SMTP dispatch had not started',
+      );
     }
 
     const now = new Date();
+    // PostgreSQL compare-and-set is the concurrency boundary: concurrent UPDATEs
+    // serialize on this row, and only the transaction that still observes an
+    // eligible state updates one row and is allowed to create an EmailAttempt.
     const claimResult = await tx.emailMessage.updateMany({
       where: {
         id: existing.id,
@@ -343,6 +490,7 @@ async function claimEmailForSending(
       },
       data: {
         status: EmailStatus.SENDING,
+        rateLimitDeferredUntil: null,
         attemptCount: { increment: 1 },
         lockedAt: now,
         lockedByWorkerId: workerId,
@@ -433,9 +581,51 @@ async function claimEmailForSending(
   });
 }
 
+async function markSmtpDispatchStarted(params: {
+  tenantId: string;
+  emailId: string;
+  attemptId: string;
+  workerId: string;
+}): Promise<Date> {
+  const smtpStartedAt = new Date();
+  await withTenantTransaction(params.tenantId, async (tx) => {
+    // Lock/refresh the email lease before writing smtp_started_at. Startup recovery
+    // takes the same row first; whichever wins determines whether SMTP may begin.
+    const lease = await tx.emailMessage.updateMany({
+      where: {
+        id: params.emailId,
+        tenantId: params.tenantId,
+        status: EmailStatus.SENDING,
+        lockedByWorkerId: params.workerId,
+      },
+      data: { lockedAt: smtpStartedAt },
+    });
+    if (lease.count !== 1) {
+      throw new Error('Email claim was lost before SMTP dispatch; send aborted');
+    }
+
+    const updated = await tx.emailAttempt.updateMany({
+      where: {
+        id: params.attemptId,
+        tenantId: params.tenantId,
+        emailId: params.emailId,
+        status: EmailAttemptStatus.STARTED,
+        smtpStartedAt: null,
+      },
+      data: { smtpStartedAt },
+    });
+
+    if (updated.count !== 1) {
+      throw new Error('Unable to establish the SMTP dispatch boundary for this email attempt');
+    }
+  });
+  return smtpStartedAt;
+}
+
 async function persistSuccessWithRetry(params: {
   execution: ClaimedEmailExecution;
-  smtpMessageId: string;
+  smtpMessageId: string | null;
+  smtpResponseCode: string | null;
   etherealPreviewUrl: string | null;
   sentAt: Date;
 }): Promise<void> {
@@ -451,7 +641,7 @@ async function persistSuccessWithRetry(params: {
             status: EmailAttemptStatus.SUCCEEDED,
             completedAt: params.sentAt,
             smtpMessageId: params.smtpMessageId,
-            smtpResponseCode: '250',
+            smtpResponseCode: params.smtpResponseCode,
           },
         });
 
@@ -511,7 +701,7 @@ async function persistSuccessWithRetry(params: {
       emailId: params.execution.emailId,
       attemptId: params.execution.attemptId,
       smtpMessageId: params.smtpMessageId,
-      etherealPreviewUrl: params.etherealPreviewUrl,
+      hasEtherealPreviewUrl: Boolean(params.etherealPreviewUrl),
     },
     'CRITICAL: SMTP accepted email but PostgreSQL SENT commit failed; suppressing resend',
   );
@@ -553,40 +743,139 @@ export async function processEmailDispatchJob(
     return { outcome: 'skipped_terminal', emailId: payload.emailId };
   }
 
-  // Reserve a distributed rate-limit slot before claiming SENDING or touching SMTP
+  // Preserve the original user-selected schedule. Rate-limit deferral is stored
+  // separately so Redis loss/recovery can reconstruct the exact next eligible time.
+  const scheduledAtMs = Math.max(
+    preflight.scheduledAt.getTime(),
+    preflight.rateLimitDeferredUntil?.getTime() ?? 0,
+  );
+  if (scheduledAtMs > Date.now()) {
+    if (!token) {
+      throw new Error('BullMQ lock token is required to defer an early email job');
+    }
+    await job.moveToDelayed(scheduledAtMs, token);
+    logger.warn(
+      {
+        jobId: job.id,
+        emailId: payload.emailId,
+        scheduledAt: preflight.scheduledAt.toISOString(),
+        rateLimitDeferredUntil: preflight.rateLimitDeferredUntil?.toISOString() ?? null,
+        workerId,
+      },
+      'Email job became active before its persisted eligible time; returned to BullMQ delayed state',
+    );
+    throw new DelayedError();
+  }
+
+  // A SENDING row is rate-limited again only when the previous attempt had not
+  // crossed the SMTP side-effect boundary and is stale/stalled. An attempt with
+  // smtpStartedAt is ambiguous and is handled by claimEmailForSending as UNKNOWN.
+  const sendingLockAgeMs = preflight.lockedAt
+    ? Date.now() - preflight.lockedAt.getTime()
+    : Infinity;
+  const stalePreSmtpSending =
+    preflight.status === EmailStatus.SENDING &&
+    !preflight.attempts[0]?.smtpStartedAt &&
+    (job.attemptsMade > 0 || sendingLockAgeMs >= Math.min(
+      env.STALE_SENDING_THRESHOLD_MS,
+      env.WORKER_LOCK_DURATION_MS,
+    ));
+  const shouldReserveCapacity =
+    preflight.status === EmailStatus.SCHEDULED ||
+    preflight.status === EmailStatus.QUEUED ||
+    stalePreSmtpSending;
+
+  // The reservation token identifies this single worker execution. Redis leases
+  // prevent another process from borrowing/releasing its slot before the DB claim.
+  const dispatchToken = randomUUID();
+  let reservationToken: string = dispatchToken;
   let reservation: ReserveSendSlotDecision | null = null;
-  if (
-    (preflight.status === EmailStatus.SCHEDULED || preflight.status === EmailStatus.QUEUED) &&
-    preflight.sender.status === SenderStatus.ACTIVE
-  ) {
+  if (shouldReserveCapacity && preflight.sender.status === SenderStatus.ACTIVE) {
     reservation = await reserveEmailSendSlot({
       tenantId: payload.tenantId,
       senderId: preflight.senderId,
       campaignId: preflight.campaignId,
       emailId: preflight.id,
+      reservationToken,
       senderHourlyLimit: preflight.sender.hourlyLimit,
       senderMinDelayMs: preflight.sender.minDelayMs,
       campaignHourlyLimit: preflight.campaign.hourlyLimit,
       campaignDelayBetweenEmailsMs: preflight.campaign.delayBetweenEmailsMs,
     });
 
+    if (reservation.allowed && reservation.reservationToken) {
+      // A committed reservation retains its original owner across a safe stale-claim
+      // recovery. Reusing that token prevents a losing duplicate worker from
+      // transferring or releasing the database winner's counted slot.
+      reservationToken = reservation.reservationToken;
+    }
+
     if (!reservation.allowed) {
       const deferredUntil = new Date(reservation.retryAtMs);
+
+      // Persist the durable notification event before committing the database
+      // deferral. Redis owns the per-window marker; if PostgreSQL cannot persist
+      // the event, release that marker so another worker can retry notification
+      // creation instead of silently suppressing the alert for the whole window.
+      if (reservation.shouldEmitEvent) {
+        try {
+          await recordRateLimitQuotaReachedEvent({
+            tenantId: payload.tenantId,
+            senderId: preflight.senderId,
+            senderEmail: preflight.sender.email,
+            campaignId: preflight.campaignId,
+            emailId: preflight.id,
+            workerId,
+            decision: reservation,
+          });
+        } catch (notificationError) {
+          try {
+            await rollbackRateLimitNotificationClaim({
+              senderId: preflight.senderId,
+              campaignId: preflight.campaignId,
+              emailId: preflight.id,
+              windowStartMs: reservation.windowStartMs,
+              reservationToken,
+              reason: reservation.reason === 'CAMPAIGN_HOURLY_LIMIT'
+                ? 'CAMPAIGN_HOURLY_LIMIT'
+                : 'SENDER_HOURLY_LIMIT',
+            });
+          } catch (rollbackError) {
+            logger.error(
+              {
+                err: rollbackError,
+                notificationError,
+                senderId: preflight.senderId,
+                emailId: preflight.id,
+                windowStartMs: reservation.windowStartMs,
+              },
+              'Failed to roll back the Redis rate-limit notification claim after PostgreSQL persistence failed',
+            );
+          }
+          throw notificationError;
+        }
+      }
 
       await withTenantTransaction(payload.tenantId, async (tx) => {
         const deferredUpdate = await tx.emailMessage.updateMany({
           where: {
             id: preflight.id,
             tenantId: payload.tenantId,
-            status: { in: [EmailStatus.SCHEDULED, EmailStatus.QUEUED] },
+            status: preflight.status,
+            ...(preflight.status === EmailStatus.SENDING
+              ? { lockedAt: preflight.lockedAt, lockedByWorkerId: preflight.lockedByWorkerId }
+              : {}),
           },
           data: {
-            status: EmailStatus.QUEUED,
-            scheduledAt: deferredUntil,
-            esVersion: { increment: 1 },
+            ...(preflight.status === EmailStatus.SCHEDULED
+              ? { status: EmailStatus.QUEUED }
+              : {}),
+            rateLimitDeferredUntil: deferredUntil,
           },
         });
-        if (deferredUpdate.count > 0) {
+        // The scheduling timestamp is intentionally not changed. The separate
+        // deferral timestamp is operational state, not the user's original schedule.
+        if (deferredUpdate.count > 0 && preflight.status !== EmailStatus.SENDING) {
           await emitEmailSearchIndexOutboxInTx(tx, {
             tenantId: payload.tenantId,
             aggregateId: preflight.id,
@@ -595,17 +884,6 @@ export async function processEmailDispatchJob(
         }
       });
 
-      if (reservation.shouldEmitEvent) {
-        await recordRateLimitQuotaReachedEvent({
-          tenantId: payload.tenantId,
-          senderId: preflight.senderId,
-          senderEmail: preflight.sender.email,
-          campaignId: preflight.campaignId,
-          emailId: preflight.id,
-          workerId,
-          decision: reservation,
-        });
-      }
 
       logger.info(
         {
@@ -616,13 +894,14 @@ export async function processEmailDispatchJob(
           emailId: preflight.id,
           reason: reservation.reason,
           deferredUntil: deferredUntil.toISOString(),
+          originalScheduledAt: preflight.scheduledAt.toISOString(),
           senderCount: reservation.senderCount,
           effectiveSenderLimit: reservation.policy.effectiveSenderHourlyLimit,
           campaignCount: reservation.campaignCount,
           effectiveCampaignLimit: reservation.policy.effectiveCampaignHourlyLimit,
           workerId,
         },
-        'Rate limit reached; rescheduling BullMQ job without failing',
+        'Rate limit or reservation lease reached; rescheduling without failing or consuming another slot',
       );
 
       await job.moveToDelayed(reservation.retryAtMs, token);
@@ -633,11 +912,12 @@ export async function processEmailDispatchJob(
   // 1. Verify status & atomically claim email + create EmailAttempt(STARTED)
   const claim = await claimEmailForSending(payload, workerId, job.attemptsMade);
   if (claim.kind === 'skip') {
-    if (reservation && !reservation.alreadyReserved) {
+    if (reservation) {
       await releaseEmailSendSlot({
         senderId: preflight.senderId,
         campaignId: preflight.campaignId,
         emailId: preflight.id,
+        reservationToken,
         windowStartMs: reservation.windowStartMs,
       });
     }
@@ -679,6 +959,15 @@ export async function processEmailDispatchJob(
       });
       await syncCampaignStatusInTx(tx, execution.tenantId, execution.campaignId);
     });
+    if (reservation) {
+      await releaseEmailSendSlot({
+        senderId: execution.senderId,
+        campaignId: execution.campaignId,
+        emailId: execution.emailId,
+        reservationToken,
+        windowStartMs: reservation.windowStartMs,
+      });
+    }
     throw new UnrecoverableError(safeMessage);
   }
 
@@ -710,13 +999,114 @@ export async function processEmailDispatchJob(
       });
       await syncCampaignStatusInTx(tx, execution.tenantId, execution.campaignId);
     });
+    if (reservation) {
+      await releaseEmailSendSlot({
+        senderId: execution.senderId,
+        campaignId: execution.campaignId,
+        emailId: execution.emailId,
+        reservationToken,
+        windowStartMs: reservation.windowStartMs,
+      });
+    }
     throw new UnrecoverableError(reason);
   }
 
-  // 3. Acquire reusable pooled Nodemailer transport for this sender
+  // 3. Acquire reusable pooled Nodemailer transport for this sender.
+  // The sender configuration is loaded by the persisted email.senderId, never by a
+  // caller-supplied SMTP identity or a shared global transporter.
   const transporter = senderTransportPool.getOrCreate(smtpConfig);
 
-  // 4. Transmit email via Ethereal/SMTP
+  if (reservation) {
+    const commitDecision = await commitEmailSendSlot({
+      senderId: execution.senderId,
+      campaignId: execution.campaignId,
+      emailId: execution.emailId,
+      reservationToken,
+      dispatchToken,
+      windowStartMs: reservation.windowStartMs,
+      spacingMs: reservation.policy.effectiveSpacingMs,
+      guardMs: env.RATE_LIMIT_SPACING_GUARD_MS,
+      rateLimitWindowMs: reservation.policy.rateLimitWindowMs,
+    });
+
+    if (!commitDecision.committed && commitDecision.retryAtMs > 0) {
+      // The reservation was valid, but another worker reached the SMTP dispatch
+      // boundary first. Roll back this pre-SMTP claim without consuming an email
+      // attempt, persist the exact retry time, release our own reservation, and
+      // defer the existing BullMQ job. Original scheduledAt remains unchanged.
+      const retryAt = new Date(commitDecision.retryAtMs);
+      await withTenantTransaction(execution.tenantId, async (tx) => {
+        const deferred = await tx.emailMessage.updateMany({
+          where: {
+            id: execution.emailId,
+            tenantId: execution.tenantId,
+            status: EmailStatus.SENDING,
+            lockedByWorkerId: workerId,
+          },
+          data: {
+            status: EmailStatus.QUEUED,
+            rateLimitDeferredUntil: retryAt,
+            attemptCount: { decrement: 1 },
+            lockedAt: null,
+            lockedByWorkerId: null,
+            errorMessage: null,
+            esVersion: { increment: 1 },
+          },
+        });
+        if (deferred.count > 0) {
+          await tx.emailAttempt.updateMany({
+            where: {
+              id: execution.attemptId,
+              tenantId: execution.tenantId,
+              emailId: execution.emailId,
+              status: EmailAttemptStatus.STARTED,
+              smtpStartedAt: null,
+            },
+            data: {
+              status: EmailAttemptStatus.FAILED,
+              completedAt: new Date(),
+              errorMessage: 'Deferred before SMTP dispatch by sender minimum-interval gate',
+            },
+          });
+          await emitEmailSearchIndexOutboxInTx(tx, {
+            tenantId: execution.tenantId,
+            aggregateId: execution.emailId,
+            emailIds: [execution.emailId],
+          });
+        }
+      });
+
+      await releaseEmailSendSlot({
+        senderId: execution.senderId,
+        campaignId: execution.campaignId,
+        emailId: execution.emailId,
+        reservationToken,
+        windowStartMs: reservation.windowStartMs,
+        allowCommitted: true,
+        preserveDeferral: true,
+      });
+      await job.moveToDelayed(retryAt.getTime(), token);
+      throw new DelayedError();
+    }
+
+    if (!commitDecision.committed) {
+      // Fail closed: the database claim exists, but this execution no longer owns
+      // a valid Redis reservation. BullMQ retry/recovery must reacquire capacity
+      // before any SMTP side effect occurs.
+      throw new Error('Rate-limit reservation lease expired before SMTP dispatch');
+    }
+  }
+
+  // Persist the external-side-effect boundary before calling SMTP. A stale SENDING
+  // attempt without this marker is safe to retry; one with it is conservatively unknown.
+  await markSmtpDispatchStarted({
+    tenantId: execution.tenantId,
+    emailId: execution.emailId,
+    attemptId: execution.attemptId,
+    workerId,
+  });
+
+  // 4. Transmit email via the selected sender's SMTP account.
   let info;
   try {
     info = await transporter.sendMail({
@@ -734,6 +1124,16 @@ export async function processEmailDispatchJob(
         'X-ZapMail-Campaign-Id': execution.campaignId,
       },
     });
+
+    const recipientFailure = classifySmtpRecipientResult({
+      recipient: execution.recipientEmail,
+      accepted: info.accepted,
+      rejected: info.rejected,
+      response: info.response,
+    });
+    if (recipientFailure) {
+      throw new SmtpDeliveryError(recipientFailure);
+    }
   } catch (error) {
     const classified = classifySmtpError(error);
     const completedAt = new Date();
@@ -828,6 +1228,20 @@ export async function processEmailDispatchJob(
       }
     });
 
+    if (reservation) {
+      await releaseEmailSendSlot({
+        senderId: execution.senderId,
+        campaignId: execution.campaignId,
+        emailId: execution.emailId,
+        reservationToken,
+        windowStartMs: reservation.windowStartMs,
+        // This branch is reached only for a classified, non-ambiguous SMTP
+        // rejection/connection outcome. Ambiguous outcomes returned above and
+        // deliberately retain the quota reservation.
+        allowCommitted: true,
+      });
+    }
+
     if (shouldRetry) {
       logger.warn(
         {
@@ -858,14 +1272,19 @@ export async function processEmailDispatchJob(
   }
 
   // 5. Capture SMTP message ID & Ethereal preview URL and persist SENT state
-  const smtpMessageId = info.messageId;
+  const smtpMessageId =
+    typeof info.messageId === 'string' && info.messageId.trim().length > 0
+      ? info.messageId
+      : null;
   const rawPreviewUrl = nodemailer.getTestMessageUrl({ ...info, pending: [] });
   const etherealPreviewUrl = typeof rawPreviewUrl === 'string' ? rawPreviewUrl : null;
+  const smtpResponseCode = extractSmtpResponseCode(info.response);
   const sentAt = new Date();
 
   await persistSuccessWithRetry({
     execution,
     smtpMessageId,
+    smtpResponseCode: smtpResponseCode === null ? null : String(smtpResponseCode),
     etherealPreviewUrl,
     sentAt,
   });
@@ -877,17 +1296,18 @@ export async function processEmailDispatchJob(
       senderId: execution.senderId,
       emailId: execution.emailId,
       attemptNumber: execution.attemptNumber,
-      smtpMessageId,
-      etherealPreviewUrl,
+      hasSmtpMessageId: Boolean(smtpMessageId),
+      smtpResponseCode,
+      hasEtherealPreviewUrl: Boolean(etherealPreviewUrl),
       workerId,
     },
-    'Email sent successfully via Ethereal SMTP',
+    'Email accepted by selected sender SMTP account',
   );
 
   return {
     outcome: 'sent',
     emailId: execution.emailId,
-    smtpMessageId,
+    ...(smtpMessageId ? { smtpMessageId } : {}),
     etherealPreviewUrl,
   };
 }

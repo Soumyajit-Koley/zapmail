@@ -25,6 +25,11 @@ const envSchema = z.object({
   WORKER_STALLED_INTERVAL_MS: z.coerce.number().int().min(5_000).max(300_000).default(30_000),
   WORKER_MAX_STALLED_COUNT: z.coerce.number().int().min(1).max(5).default(1),
   STALE_SENDING_THRESHOLD_MS: z.coerce.number().int().min(30_000).max(3_600_000).default(120_000),
+  SMTP_POOL_MAX_CONNECTIONS: z.coerce.number().int().min(1).max(20).default(3),
+  SMTP_POOL_MAX_MESSAGES: z.coerce.number().int().min(1).max(10_000).default(100),
+  SMTP_CONNECTION_TIMEOUT_MS: z.coerce.number().int().min(1_000).max(120_000).default(15_000),
+  SMTP_GREETING_TIMEOUT_MS: z.coerce.number().int().min(1_000).max(120_000).default(10_000),
+  SMTP_SOCKET_TIMEOUT_MS: z.coerce.number().int().min(1_000).max(300_000).default(20_000),
 
   ELASTICSEARCH_NODE: z.string().url().default('http://localhost:9200'),
   ELASTICSEARCH_INDEX_EMAILS: z.string().min(1).default('zapmail_emails_v1'),
@@ -65,7 +70,12 @@ const envSchema = z.object({
     .optional()
     .transform((v) => (v && v.trim().length > 0 ? v.trim() : undefined)),
 
+  // MIN_SEND_INTERVAL_MS is the preferred public name. The older
+  // MIN_DELAY_BETWEEN_SENDS_MS remains supported for existing deployments.
+  MIN_SEND_INTERVAL_MS: z.coerce.number().int().min(0).max(3_600_000).optional(),
   MIN_DELAY_BETWEEN_SENDS_MS: z.coerce.number().int().min(0).max(3_600_000).default(2000),
+  RATE_LIMIT_WINDOW_MS: z.coerce.number().int().min(60_000).max(86_400_000).default(3_600_000),
+  RATE_LIMIT_RESERVATION_LEASE_MS: z.coerce.number().int().min(10_000).max(900_000).default(180_000),
   DEFAULT_MAX_EMAILS_PER_HOUR_PER_SENDER: z.coerce.number().int().min(1).max(1_000_000).default(200),
   MAX_EMAILS_PER_HOUR_PER_SENDER: z.coerce.number().int().min(1).max(1_000_000).default(1000),
   RATE_LIMIT_SPACING_GUARD_MS: z.coerce.number().int().min(0).max(5_000).default(50),
@@ -81,12 +91,20 @@ const envSchema = z.object({
   SLACK_CLIENT_ID: z.string().min(1, 'SLACK_CLIENT_ID is required'),
   SLACK_CLIENT_SECRET: z.string().min(1, 'SLACK_CLIENT_SECRET is required'),
   SLACK_REDIRECT_URI: z.string().url('SLACK_REDIRECT_URI must be a valid URL'),
-  SLACK_OAUTH_SCOPES: z.string().min(1).default('incoming-webhook'),
+  SLACK_OAUTH_SCOPES: z
+    .string()
+    .min(1)
+    .default('incoming-webhook')
+    .refine(
+      (scopes) => scopes.split(/[ ,]+/).includes('incoming-webhook'),
+      'SLACK_OAUTH_SCOPES must include incoming-webhook for Slack rate-limit alerts',
+    ),
   SLACK_OAUTH_TX_COOKIE_NAME: z.string().min(1).default('zapmail_slack_oauth_tx'),
 
   SLACK_NOTIFICATION_MAX_ATTEMPTS: z.coerce.number().int().min(1).max(20).default(5),
   SLACK_NOTIFICATION_RETRY_DELAY_MS: z.coerce.number().int().min(1_000).max(300_000).default(10_000),
   SLACK_WEBHOOK_TIMEOUT_MS: z.coerce.number().int().min(1_000).max(60_000).default(10_000),
+  SLACK_NOTIFICATION_CLAIM_LEASE_MS: z.coerce.number().int().min(15_000).max(600_000).default(60_000),
 
   BULL_BOARD_ENABLED: z
     .enum(['true', 'false'])
@@ -120,14 +138,27 @@ if (
   process.exit(1);
 }
 
+if (parsed.data.SLACK_NOTIFICATION_CLAIM_LEASE_MS <= parsed.data.SLACK_WEBHOOK_TIMEOUT_MS + 5_000) {
+  console.error(
+    'Invalid environment configuration:\n  - SLACK_NOTIFICATION_CLAIM_LEASE_MS must exceed SLACK_WEBHOOK_TIMEOUT_MS by at least 5 seconds',
+  );
+  process.exit(1);
+}
+
 if (parsed.data.SESSION_COOKIE_SAME_SITE === 'none' && parsed.data.NODE_ENV !== 'production') {
   console.warn(
     'SESSION_COOKIE_SAME_SITE=none requires HTTPS (Secure=true) in modern browsers.',
   );
 }
 
+const effectiveMinSendIntervalMs =
+  parsed.data.MIN_SEND_INTERVAL_MS ?? parsed.data.MIN_DELAY_BETWEEN_SENDS_MS;
+
 export const env = {
   ...parsed.data,
+  MIN_SEND_INTERVAL_MS: effectiveMinSendIntervalMs,
+  // Normalized compatibility property used by existing campaign/sender schemas.
+  MIN_DELAY_BETWEEN_SENDS_MS: effectiveMinSendIntervalMs,
   isProduction: parsed.data.NODE_ENV === 'production',
   isDevelopment: parsed.data.NODE_ENV === 'development',
   isTest: parsed.data.NODE_ENV === 'test',

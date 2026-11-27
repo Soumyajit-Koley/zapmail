@@ -16,7 +16,12 @@ export {
   senderTransportPool,
   verifySmtpConnection,
 } from './senderTransportPool';
-export { classifySmtpError, SmtpDeliveryError } from './smtpErrors';
+export {
+  classifySmtpError,
+  classifySmtpRecipientResult,
+  extractSmtpResponseCode,
+  SmtpDeliveryError,
+} from './smtpErrors';
 export type {
   CreateDemoSenderInput,
   CreateSenderInput,

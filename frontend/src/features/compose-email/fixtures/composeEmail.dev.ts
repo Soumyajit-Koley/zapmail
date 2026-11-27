@@ -5,6 +5,7 @@ import type {
   EmailSender,
   ScheduleEmailPayload,
   SendEmailPayload,
+  UploadedAttachmentRef,
 } from '@/types/compose';
 import { ComposeServiceError } from '@/services/composeEmailService';
 
@@ -52,6 +53,17 @@ export function createDevPreviewComposeService(): ComposeEmailService {
         'BACKEND_NOT_CONFIGURED',
         'Demo sender accounts cannot be added in development preview mode.'
       );
+    },
+
+    async uploadAttachments(
+      files: readonly File[]
+    ): Promise<UploadedAttachmentRef[]> {
+      return files.map((file, index) => ({
+        id: `dev-attachment-${index}-${file.name}`,
+        name: file.name,
+        size: file.size,
+        type: file.type,
+      }));
     },
 
     async sendImmediateEmail(_payload: SendEmailPayload): Promise<never> {

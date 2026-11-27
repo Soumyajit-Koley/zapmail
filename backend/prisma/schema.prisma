@@ -102,10 +102,12 @@ enum RateLimitType {
 }
 
 enum SlackNotificationStatus {
-  PENDING @map("pending")
-  SENT    @map("sent")
-  SKIPPED @map("skipped")
-  FAILED  @map("failed")
+  PENDING  @map("pending")
+  SENDING  @map("sending")
+  SENT     @map("sent")
+  SKIPPED  @map("skipped")
+  FAILED   @map("failed")
+  UNKNOWN  @map("unknown")
 
   @@map("slack_notification_status")
 }
@@ -276,6 +278,7 @@ model EmailMessage {
   bodyHtml                 String      @map("body_html") @db.Text
   bodyText                 String      @map("body_text") @db.Text
   scheduledAt              DateTime    @map("scheduled_at") @db.Timestamptz(3)
+  rateLimitDeferredUntil   DateTime?   @map("rate_limit_deferred_until") @db.Timestamptz(3)
   sentAt                   DateTime?   @map("sent_at") @db.Timestamptz(3)
   status                   EmailStatus @default(SCHEDULED)
   bullJobId                String?     @unique @map("bull_job_id") @db.VarChar(255)
@@ -304,6 +307,7 @@ model EmailMessage {
   @@index([tenantId, senderId, status])
   @@index([tenantId, recipientEmailNormalized])
   @@index([status, scheduledAt])
+  @@index([status, rateLimitDeferredUntil])
   @@index([status, lockedAt])
   @@map("email_messages")
 }
@@ -319,6 +323,7 @@ model EmailAttempt {
   attemptNumber    Int                @map("attempt_number")
   status           EmailAttemptStatus @default(STARTED)
   attemptedAt      DateTime           @default(now()) @map("attempted_at") @db.Timestamptz(3)
+  smtpStartedAt    DateTime?          @map("smtp_started_at") @db.Timestamptz(3)
   completedAt      DateTime?          @map("completed_at") @db.Timestamptz(3)
   errorMessage     String?            @map("error_message") @db.Text
   smtpMessageId    String?            @map("smtp_message_id") @db.VarChar(512)
@@ -401,14 +406,15 @@ model OutboxEvent {
   aggregateId   String            @map("aggregate_id") @db.Uuid
   eventType     String            @map("event_type") @db.VarChar(128)
   payload       Json
-  status        OutboxEventStatus @default(PENDING)
-  attempts      Int               @default(0)
-  maxAttempts   Int               @default(10) @map("max_attempts")
-  availableAt   DateTime          @default(now()) @map("available_at") @db.Timestamptz(3)
-  publishedAt   DateTime?         @map("published_at") @db.Timestamptz(3)
-  lastError     String?           @map("last_error") @db.Text
-  createdAt     DateTime          @default(now()) @map("created_at") @db.Timestamptz(3)
-  updatedAt     DateTime          @updatedAt @map("updated_at") @db.Timestamptz(3)
+  status              OutboxEventStatus @default(PENDING)
+  attempts            Int               @default(0)
+  processingAttempts  Int               @default(0) @map("processing_attempts")
+  maxAttempts         Int               @default(10) @map("max_attempts")
+  availableAt         DateTime          @default(now()) @map("available_at") @db.Timestamptz(3)
+  publishedAt         DateTime?         @map("published_at") @db.Timestamptz(3)
+  lastError           String?           @map("last_error") @db.Text
+  createdAt           DateTime          @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt           DateTime          @updatedAt @map("updated_at") @db.Timestamptz(3)
 
   tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
 
@@ -468,8 +474,12 @@ model RateLimitEvent {
   currentCount            Int                      @map("current_count")
   limitValue              Int                      @map("limit_value")
   deferredUntil           DateTime                 @map("deferred_until") @db.Timestamptz(3)
+  pendingEmailCount       Int                      @default(0) @map("pending_email_count")
   workerId                String?                  @map("worker_id") @db.VarChar(128)
   slackNotificationStatus SlackNotificationStatus? @map("slack_notification_status")
+  slackDeliveryClaimToken String?                  @map("slack_delivery_claim_token") @db.VarChar(128)
+  slackDeliveryLeaseUntil DateTime?                @map("slack_delivery_lease_until") @db.Timestamptz(3)
+  slackDeliveryStartedAt  DateTime?                @map("slack_delivery_started_at") @db.Timestamptz(3)
   slackNotifiedAt         DateTime?                @map("slack_notified_at") @db.Timestamptz(3)
   slackNotificationError  String?                  @map("slack_notification_error") @db.Text
   createdAt               DateTime                 @default(now()) @map("created_at") @db.Timestamptz(3)
@@ -482,5 +492,6 @@ model RateLimitEvent {
   @@index([tenantId, senderId, createdAt(sort: Desc)])
   @@index([tenantId, emailId])
   @@index([deferredUntil])
+  @@index([slackDeliveryLeaseUntil])
   @@map("rate_limit_events")
 }

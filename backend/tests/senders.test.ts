@@ -276,6 +276,19 @@ describe('Multi-Sender Accounts API & Reusable Transport Pool', () => {
     expect(tA1).not.toBe(tB);
     expect(pool.size()).toBe(2);
     expect(nodemailer.createTransport).toHaveBeenCalledTimes(2);
+    expect(nodemailer.createTransport).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({
+        pool: true,
+        host: 'smtp.ethereal.email',
+        auth: { user: 'a@ethereal.email', pass: 'pass-a' },
+        maxConnections: expect.any(Number),
+        maxMessages: expect.any(Number),
+        connectionTimeout: expect.any(Number),
+        greetingTimeout: expect.any(Number),
+        socketTimeout: expect.any(Number),
+      }),
+    );
 
     pool.evict('sender-a');
     expect(pool.size()).toBe(1);

@@ -1,7 +1,15 @@
+import 'dotenv/config';
+
+const postgresUser = encodeURIComponent(process.env.POSTGRES_USER || 'zapmail');
+const postgresPassword = encodeURIComponent(
+  process.env.POSTGRES_PASSWORD || 'zapmail_dev_password',
+);
+const postgresPort = process.env.POSTGRES_PORT || '5432';
+
 process.env.NODE_ENV = 'test';
 process.env.PORT = '4001';
 process.env.LOG_LEVEL = 'silent';
-process.env.DATABASE_URL = 'postgresql://zapmail:zapmail@localhost:5432/zapmail_test';
+process.env.DATABASE_URL = `postgresql://${postgresUser}:${postgresPassword}@localhost:${postgresPort}/zapmail_test?schema=public`;
 process.env.REDIS_URL = 'redis://localhost:6379';
 process.env.ELASTICSEARCH_NODE = 'http://localhost:9200';
 process.env.CLOUDINARY_CLOUD_NAME = 'test-cloud';

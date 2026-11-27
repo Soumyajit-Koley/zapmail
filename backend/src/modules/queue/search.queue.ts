@@ -44,6 +44,20 @@ export async function enqueueSearchIndexSyncJob(
   payload: SearchIndexJobPayload,
 ): Promise<string> {
   const jobId = buildSearchIndexBullJobId(outboxEventId);
+  const existingJob = await searchIndexingQueue.getJob(jobId);
+  if (existingJob) {
+    const existingState = await existingJob.getState();
+    if (existingState === 'failed' || existingState === 'unknown') {
+      // A durable outbox retry reuses the same event ID. Remove only the
+      // terminal failed job so the deterministic ID can be safely re-enqueued.
+      await existingJob.remove();
+    } else {
+      // Waiting, delayed, active, completed and paused jobs already represent
+      // this outbox event. Do not create a second queue job.
+      return jobId;
+    }
+  }
+
   await searchIndexingQueue.add(SEARCH_INDEX_SYNC_JOB_NAME, payload, {
     ...DEFAULT_SEARCH_JOB_OPTIONS,
     jobId,

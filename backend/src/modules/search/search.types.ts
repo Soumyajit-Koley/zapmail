@@ -18,6 +18,8 @@ export interface IndexedEmailDocument {
 export interface SearchIndexJobPayload {
   tenantId: string;
   emailIds: string[];
+  /** Durable PostgreSQL outbox identity used to recover exhausted BullMQ jobs. */
+  outboxEventId?: string;
 }
 
 export type EmailSearchDateField = 'scheduledAt' | 'sentAt' | 'createdAt';
@@ -42,6 +44,12 @@ export interface SearchEmailsQuery {
   dateField: EmailSearchDateField;
   dateFrom?: Date;
   dateTo?: Date;
+  scheduledFrom?: Date;
+  scheduledTo?: Date;
+  sentFrom?: Date;
+  sentTo?: Date;
+  createdFrom?: Date;
+  createdTo?: Date;
   page: number;
   limit: number;
   sortBy: EmailSearchSortBy;

@@ -7,10 +7,19 @@ import type {
 } from '@/types/email';
 
 const SCHEDULED_EMAILS_ENDPOINT = '/api/v1/emails/scheduled';
+const SENT_EMAILS_ENDPOINT = '/api/v1/emails/sent';
 const PAGE_SIZE = 100;
 
-function isScheduledEmailStatus(status: string): status is ScheduledEmailStatus {
-  return status === 'scheduled' || status === 'queued' || status === 'sending';
+function isEmailStatus(status: string): status is ScheduledEmailStatus {
+  return (
+    status === 'scheduled' ||
+    status === 'queued' ||
+    status === 'sending' ||
+    status === 'sent' ||
+    status === 'failed' ||
+    status === 'delivery_unknown' ||
+    status === 'cancelled'
+  );
 }
 
 export class ScheduledEmailServiceError extends Error {
@@ -31,6 +40,7 @@ interface ApiErrorResponse {
 
 interface ScheduledEmailPage {
   items: ScheduledEmail[];
+  total: number;
   totalPages: number;
 }
 
@@ -41,7 +51,19 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function parseScheduledEmail(value: unknown): ScheduledEmail | null {
   if (!isRecord(value)) return null;
 
-  const { id, recipientEmail, subject, bodyPreview, scheduledAt, status } = value;
+  const { id, recipientEmail, subject, bodyPreview, scheduledAt, sentAt, status } =
+    value;
+  const senderValue = value.sender;
+  if (!isRecord(senderValue)) return null;
+  const senderName = senderValue.name ?? senderValue.displayName;
+  if (
+    typeof senderValue.id !== 'string' ||
+    typeof senderValue.email !== 'string' ||
+    typeof senderName !== 'string'
+  ) {
+    return null;
+  }
+
   if (
     typeof id !== 'string' ||
     typeof recipientEmail !== 'string' ||
@@ -49,28 +71,41 @@ function parseScheduledEmail(value: unknown): ScheduledEmail | null {
     (bodyPreview !== undefined && typeof bodyPreview !== 'string') ||
     typeof scheduledAt !== 'string' ||
     !Number.isFinite(Date.parse(scheduledAt)) ||
+    (sentAt !== undefined &&
+      sentAt !== null &&
+      (typeof sentAt !== 'string' || !Number.isFinite(Date.parse(sentAt)))) ||
     typeof status !== 'string' ||
-    !isScheduledEmailStatus(status)
+    !isEmailStatus(status)
   ) {
     return null;
   }
 
   return {
     id,
+    sender: {
+      id: senderValue.id,
+      name: senderName,
+      email: senderValue.email,
+    },
     recipientEmail,
     subject,
     ...(typeof bodyPreview === 'string' ? { bodyPreview } : {}),
     scheduledAt,
+    sentAt: typeof sentAt === 'string' ? sentAt : null,
     status,
     isStarred: false,
   };
 }
 
-function parseScheduledEmailPage(value: unknown, expectedPage: number): ScheduledEmailPage {
+function parseScheduledEmailPage(
+  value: unknown,
+  expectedPage: number,
+  mailbox: 'scheduled' | 'sent'
+): ScheduledEmailPage {
   if (!isRecord(value) || value.success !== true || !isRecord(value.data)) {
     throw new ScheduledEmailServiceError(
       'INVALID_RESPONSE',
-      'Server returned an invalid scheduled email response.'
+      `Server returned an invalid ${mailbox} email response.`
     );
   }
 
@@ -79,13 +114,16 @@ function parseScheduledEmailPage(value: unknown, expectedPage: number): Schedule
     !Array.isArray(items) ||
     !isRecord(pagination) ||
     pagination.page !== expectedPage ||
+    typeof pagination.total !== 'number' ||
+    !Number.isInteger(pagination.total) ||
+    pagination.total < 0 ||
     typeof pagination.totalPages !== 'number' ||
     !Number.isInteger(pagination.totalPages) ||
     pagination.totalPages < 0
   ) {
     throw new ScheduledEmailServiceError(
       'INVALID_RESPONSE',
-      'Server returned invalid scheduled email pagination.'
+      `Server returned invalid ${mailbox} email pagination.`
     );
   }
 
@@ -95,7 +133,7 @@ function parseScheduledEmailPage(value: unknown, expectedPage: number): Schedule
     if (!parsedItem) {
       throw new ScheduledEmailServiceError(
         'INVALID_RESPONSE',
-        'Server returned an invalid scheduled email record.'
+        `Server returned an invalid ${mailbox} email record.`
       );
     }
     parsedItems.push(parsedItem);
@@ -103,11 +141,15 @@ function parseScheduledEmailPage(value: unknown, expectedPage: number): Schedule
 
   return {
     items: parsedItems,
+    total: pagination.total,
     totalPages: pagination.totalPages,
   };
 }
 
-async function getErrorMessage(response: Response): Promise<string> {
+async function getErrorMessage(
+  response: Response,
+  mailbox: 'scheduled' | 'sent'
+): Promise<string> {
   try {
     const body = (await response.json()) as ApiErrorResponse;
     if (
@@ -121,12 +163,12 @@ async function getErrorMessage(response: Response): Promise<string> {
   }
 
   if (response.status === 401) {
-    return 'Your session has expired. Sign in again to view scheduled emails.';
+    return `Your session has expired. Sign in again to view ${mailbox} emails.`;
   }
   if (response.status === 403) {
-    return 'You do not have permission to view these scheduled emails.';
+    return `You do not have permission to view these ${mailbox} emails.`;
   }
-  return 'Failed to load scheduled emails. Please try again.';
+  return `Failed to load ${mailbox} emails. Please try again.`;
 }
 
 function getApiBaseUrl(): string {
@@ -137,18 +179,68 @@ function getApiBaseUrl(): string {
 function createPageUrl(
   baseUrl: string,
   page: number,
-  params?: ScheduledEmailQueryParams
+  params: ScheduledEmailQueryParams | undefined,
+  endpoint: string,
+  limit = PAGE_SIZE
 ): string {
   const query = new URLSearchParams({
     page: String(page),
-    limit: String(PAGE_SIZE),
+    limit: String(limit),
   });
   const search = params?.search?.trim();
   if (search) query.set('q', search);
-  return `${baseUrl}${SCHEDULED_EMAILS_ENDPOINT}?${query.toString()}`;
+  return `${baseUrl}${endpoint}?${query.toString()}`;
 }
 
-export function createScheduledEmailService(): ScheduledEmailService {
+async function fetchEmailPage(
+  baseUrl: string,
+  endpoint: string,
+  mailbox: 'scheduled' | 'sent',
+  page: number,
+  params: ScheduledEmailQueryParams | undefined,
+  signal: AbortSignal | undefined,
+  limit = PAGE_SIZE
+): Promise<ScheduledEmailPage> {
+  let response: Response;
+  try {
+    response = await fetch(createPageUrl(baseUrl, page, params, endpoint, limit), {
+      method: 'GET',
+      credentials: 'include',
+      headers: { Accept: 'application/json' },
+      signal,
+    });
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    throw new ScheduledEmailServiceError(
+      'NETWORK_ERROR',
+      `Unable to reach the backend while loading ${mailbox} emails.`
+    );
+  }
+
+  if (!response.ok) {
+    throw new ScheduledEmailServiceError(
+      'REQUEST_FAILED',
+      await getErrorMessage(response, mailbox)
+    );
+  }
+
+  let payload: unknown;
+  try {
+    payload = await response.json();
+  } catch {
+    throw new ScheduledEmailServiceError(
+      'INVALID_RESPONSE',
+      `Server returned an unreadable ${mailbox} email response.`
+    );
+  }
+
+  return parseScheduledEmailPage(payload, page, mailbox);
+}
+
+export function createScheduledEmailService(
+  endpoint = SCHEDULED_EMAILS_ENDPOINT,
+  mailbox: 'scheduled' | 'sent' = 'scheduled'
+): ScheduledEmailService {
   return {
     async listScheduledEmails(
       params?: ScheduledEmailQueryParams,
@@ -158,7 +250,7 @@ export function createScheduledEmailService(): ScheduledEmailService {
       if (!baseUrl && !import.meta.env.DEV) {
         throw new ScheduledEmailServiceError(
           'BACKEND_NOT_CONFIGURED',
-          'Scheduled emails backend service is not configured. Set VITE_API_BASE_URL.'
+          `${mailbox} emails backend service is not configured. Set VITE_API_BASE_URL.`
         );
       }
 
@@ -166,48 +258,46 @@ export function createScheduledEmailService(): ScheduledEmailService {
       let totalPages = 1;
 
       for (let page = 1; page <= totalPages; page += 1) {
-        let response: Response;
-        try {
-          response = await fetch(createPageUrl(baseUrl, page, params), {
-            method: 'GET',
-            credentials: 'include',
-            headers: { Accept: 'application/json' },
-            signal,
-          });
-        } catch (error) {
-          if (signal?.aborted) throw error;
-          throw new ScheduledEmailServiceError(
-            'NETWORK_ERROR',
-            'Unable to reach the backend while loading scheduled emails.'
-          );
-        }
-
-        if (!response.ok) {
-          throw new ScheduledEmailServiceError(
-            'REQUEST_FAILED',
-            await getErrorMessage(response)
-          );
-        }
-
-        let payload: unknown;
-        try {
-          payload = await response.json();
-        } catch {
-          throw new ScheduledEmailServiceError(
-            'INVALID_RESPONSE',
-            'Server returned an unreadable scheduled email response.'
-          );
-        }
-
-        const result = parseScheduledEmailPage(payload, page);
+        const result = await fetchEmailPage(
+          baseUrl,
+          endpoint,
+          mailbox,
+          page,
+          params,
+          signal
+        );
         allItems.push(...result.items);
         totalPages = result.totalPages;
       }
 
       return allItems;
     },
+
+    async getEmailCount(signal?: AbortSignal): Promise<number> {
+      const baseUrl = getApiBaseUrl();
+      if (!baseUrl && !import.meta.env.DEV) {
+        throw new ScheduledEmailServiceError(
+          'BACKEND_NOT_CONFIGURED',
+          `${mailbox} emails backend service is not configured. Set VITE_API_BASE_URL.`
+        );
+      }
+
+      const result = await fetchEmailPage(
+        baseUrl,
+        endpoint,
+        mailbox,
+        1,
+        undefined,
+        signal,
+        1
+      );
+      return result.total;
+    },
   };
 }
 
 export const scheduledEmailService: ScheduledEmailService =
   createScheduledEmailService();
+
+export const sentEmailService: ScheduledEmailService =
+  createScheduledEmailService(SENT_EMAILS_ENDPOINT, 'sent');

@@ -18,14 +18,6 @@ const SLACK_TOKEN_EXCHANGE_URL = 'https://slack.com/api/oauth.v2.access';
 const SLACK_AUTH_REVOKE_URL = 'https://slack.com/api/auth.revoke';
 const SLACK_OAUTH_STATE_TTL_SECONDS = 10 * 60;
 
-export function isSlackOAuthConfigured(): boolean {
-  return [env.SLACK_CLIENT_ID, env.SLACK_CLIENT_SECRET].every(
-    (value) =>
-      value.trim().length > 0 &&
-      !/^(your_|replace_|changeme|todo)/i.test(value.trim()),
-  );
-}
-
 function stateRedisKey(state: string): string {
   return `${env.REDIS_KEY_PREFIX}:oauth:slack:state:${sha256Hex(state)}`;
 }
@@ -38,8 +30,14 @@ function timingSafeCompare(a: string, b: string): boolean {
 }
 
 export function sanitizeSlackReturnTo(rawReturnTo?: string): string {
-  if (!rawReturnTo || !rawReturnTo.startsWith('/') || rawReturnTo.startsWith('//')) {
-    return '/settings';
+  if (
+    !rawReturnTo ||
+    !rawReturnTo.startsWith('/') ||
+    rawReturnTo.startsWith('//') ||
+    rawReturnTo.includes('\\') ||
+    /[\u0000-\u001f]/.test(rawReturnTo)
+  ) {
+    return '/dashboard/settings/integrations';
   }
   return rawReturnTo;
 }
@@ -53,12 +51,6 @@ export async function createSlackAuthorizationRequest(params: {
   txBindingToken: string;
   ttlSeconds: number;
 }> {
-  if (!isSlackOAuthConfigured()) {
-    throw ApiError.serviceUnavailable(
-      'Slack OAuth is not configured. Set SLACK_CLIENT_ID and SLACK_CLIENT_SECRET.',
-    );
-  }
-
   const state = crypto.randomBytes(32).toString('base64url');
   const txBindingToken = crypto.randomBytes(32).toString('base64url');
 
@@ -94,16 +86,10 @@ export async function createSlackAuthorizationRequest(params: {
   };
 }
 
-export async function completeSlackOAuthCallback(params: {
-  code: string;
+export async function consumeSlackOAuthState(params: {
   state: string;
   txBindingCookie: string | undefined;
-}): Promise<{
-  connection: PublicSlackConnection;
-  tenantId: string;
-  userId: string;
-  returnTo: string;
-}> {
+}): Promise<SlackOAuthStatePayload> {
   if (!params.txBindingCookie) {
     throw ApiError.unauthorized('Missing Slack OAuth browser verification cookie');
   }
@@ -127,6 +113,24 @@ export async function completeSlackOAuthCallback(params: {
   if (!timingSafeCompare(sha256Hex(params.txBindingCookie), stored.txBindingHash)) {
     throw ApiError.unauthorized('Slack OAuth browser session binding mismatch');
   }
+
+  return stored;
+}
+
+export async function completeSlackOAuthCallback(params: {
+  code: string;
+  state: string;
+  txBindingCookie: string | undefined;
+}): Promise<{
+  connection: PublicSlackConnection;
+  tenantId: string;
+  userId: string;
+  returnTo: string;
+}> {
+  const stored = await consumeSlackOAuthState({
+    state: params.state,
+    txBindingCookie: params.txBindingCookie,
+  });
 
   const formBody = new URLSearchParams({
     client_id: env.SLACK_CLIENT_ID,

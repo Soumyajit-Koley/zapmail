@@ -1,8 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Outlet, useNavigate } from 'react-router-dom';
+import { Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { DashboardSidePanel, DashboardTopBar } from '@/components/layout';
 import { useAuth } from '@/hooks/useAuth';
 import { useEmailMailbox } from '@/hooks/useEmailMailbox';
+import {
+  scheduledEmailService,
+  sentEmailService,
+} from '@/services/scheduledEmailService';
 import type {
   DashboardCounts,
   DashboardFilterState,
@@ -19,6 +23,7 @@ export function DashboardLayout({
   isPreviewMode = false,
 }: DashboardLayoutProps) {
   const navigate = useNavigate();
+  const location = useLocation();
   const { user, logout, isSubmitting } = useAuth();
   const { archivedEmails } = useEmailMailbox();
 
@@ -53,6 +58,26 @@ export function DashboardLayout({
       return { ...prev, ...nextCounts };
     });
   }, []);
+
+  useEffect(() => {
+    if (isPreviewMode) return;
+
+    const controller = new AbortController();
+    void Promise.all([
+      scheduledEmailService.getEmailCount(controller.signal),
+      sentEmailService.getEmailCount(controller.signal),
+    ])
+      .then(([scheduled, sent]) => {
+        if (controller.signal.aborted) return;
+        setCounts({ scheduled, sent });
+      })
+      .catch(() => {
+        if (controller.signal.aborted) return;
+        setCounts({ scheduled: undefined, sent: undefined });
+      });
+
+    return () => controller.abort();
+  }, [isPreviewMode, location.pathname, refreshTrigger, setCounts]);
 
   const mergedCounts = useMemo<DashboardCounts>(
     () => ({
@@ -156,6 +181,9 @@ export function DashboardLayout({
           searchQuery={searchQuery}
           filters={filters}
           isRefreshing={isRefreshing}
+          showMailboxControls={
+            location.pathname !== `${basePath}/settings/integrations`
+          }
           onSearchChange={setSearchQuery}
           onFiltersChange={setFilters}
           onRefresh={handleRefresh}

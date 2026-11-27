@@ -9,8 +9,13 @@ import {
 import { connectRateLimitRedis, disconnectRateLimitRedis } from '../rate-limit';
 import { ensureEmailIndexExists } from '../search';
 import { reconcileMissingDelayedJobs, reconcileStaleSendingEmails } from './email.recovery';
-import { createEmailDispatchWorker, type EmailDispatchWorker } from './email.worker';
+import {
+  createEmailDispatchWorker,
+  type EmailDispatchWorker,
+} from './email.worker';
 import { createSearchIndexWorker, type SearchIndexWorker } from './search.worker';
+import { reconcileFailedSearchIndexJobs } from './search.recovery';
+import { reconcileSlackNotificationJobs } from './slack.recovery';
 import {
   createSlackNotificationWorker,
   type SlackNotificationWorker,
@@ -40,6 +45,13 @@ export async function initializeWorkers(): Promise<WorkerRuntimeHandle> {
 
   // 4. Start PostgreSQL transactional outbox -> BullMQ publisher
   await outboxPublisher.start();
+  await reconcileFailedSearchIndexJobs('worker-startup').catch((error) => {
+    logger.error({ err: error }, 'Elasticsearch failed-job reconciliation failed during startup');
+  });
+  await outboxPublisher.triggerDrain('search-index-startup-recovery');
+  await reconcileSlackNotificationJobs('worker-startup').catch((error) => {
+    logger.error({ err: error }, 'Slack notification queue reconciliation failed during startup');
+  });
 
   // 5. Start dedicated BullMQ email dispatch, Slack notification, and Elasticsearch indexing workers
   const emailWorker: EmailDispatchWorker = createEmailDispatchWorker();
@@ -57,13 +69,21 @@ export async function initializeWorkers(): Promise<WorkerRuntimeHandle> {
 
   return {
     onRedisReady: () => {
-      void reconcileStaleSendingEmails('redis-reconnected').catch((error) => {
-        logger.error({ err: error }, 'Failed stale SENDING reconciliation after Redis reconnect');
+      // Run the two recovery passes sequentially: stale SENDING emails without an
+      // SMTP-start marker become QUEUED and must be visible to the queue reconstruction
+      // pass in this same reconnect cycle.
+      void (async () => {
+        await reconcileStaleSendingEmails('redis-reconnected');
+        await reconcileMissingDelayedJobs('redis-reconnected');
+        await reconcileFailedSearchIndexJobs('redis-reconnected');
+        await outboxPublisher.triggerDrain('redis-reconnected');
+        await reconcileSlackNotificationJobs('redis-reconnected');
+      })().catch((error) => {
+        logger.error(
+          { err: error },
+          'Failed sequential email/outbox recovery after Redis reconnect',
+        );
       });
-      void reconcileMissingDelayedJobs('redis-reconnected').catch((error) => {
-        logger.error({ err: error }, 'Failed missing delayed-job reconciliation after Redis reconnect');
-      });
-      void outboxPublisher.triggerDrain('redis-reconnected');
     },
     onRedisDisconnect: () => {
       logger.warn('Worker Redis connection lost; BullMQ and OutboxPublisher awaiting recovery');
@@ -89,7 +109,14 @@ export async function initializeWorkers(): Promise<WorkerRuntimeHandle> {
 
 export { processEmailDispatchJob, syncCampaignStatusInTx } from './email.processor';
 export { reconcileMissingDelayedJobs, reconcileStaleSendingEmails } from './email.recovery';
-export { createEmailDispatchWorker, type EmailDispatchWorker } from './email.worker';
+export {
+  createEmailDispatchWorker,
+  EMAIL_WORKER_INSTANCE_ID,
+  buildEmailWorkerInstanceId,
+  type EmailDispatchWorker,
+} from './email.worker';
+export { reconcileSlackNotificationJobs } from './slack.recovery';
+export { reconcileFailedSearchIndexJobs } from './search.recovery';
 export {
   createSlackNotificationWorker,
   processSlackNotificationJob,

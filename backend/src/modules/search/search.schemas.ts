@@ -57,9 +57,15 @@ export const searchEmailsQuerySchema = z
       .optional(),
     dateTo: z
       .string()
-      .datetime({ offset: true, message: 'dateTo must be an ISO-8601 UTC timestamp' })
+      .datetime({ offset: true, message: 'dateTo must be an ISO-8601 timestamp' })
       .transform((iso) => new Date(iso))
       .optional(),
+    scheduledFrom: z.string().datetime({ offset: true }).transform((iso) => new Date(iso)).optional(),
+    scheduledTo: z.string().datetime({ offset: true }).transform((iso) => new Date(iso)).optional(),
+    sentFrom: z.string().datetime({ offset: true }).transform((iso) => new Date(iso)).optional(),
+    sentTo: z.string().datetime({ offset: true }).transform((iso) => new Date(iso)).optional(),
+    createdFrom: z.string().datetime({ offset: true }).transform((iso) => new Date(iso)).optional(),
+    createdTo: z.string().datetime({ offset: true }).transform((iso) => new Date(iso)).optional(),
     page: z.coerce.number().int().min(1).max(1_000).default(1),
     limit: z.coerce.number().int().min(1).max(100).default(20),
     sortBy: z
@@ -79,6 +85,22 @@ export const searchEmailsQuerySchema = z
     message: 'dateFrom must be earlier than or equal to dateTo',
     path: ['dateFrom'],
   })
+  .refine((data) => !(data.scheduledFrom && data.scheduledTo && data.scheduledFrom > data.scheduledTo), {
+    message: 'scheduledFrom must be earlier than or equal to scheduledTo',
+    path: ['scheduledFrom'],
+  })
+  .refine((data) => !(data.sentFrom && data.sentTo && data.sentFrom > data.sentTo), {
+    message: 'sentFrom must be earlier than or equal to sentTo',
+    path: ['sentFrom'],
+  })
+  .refine((data) => !(data.createdFrom && data.createdTo && data.createdFrom > data.createdTo), {
+    message: 'createdFrom must be earlier than or equal to createdTo',
+    path: ['createdFrom'],
+  })
+  .refine((data) => (data.page - 1) * data.limit + data.limit <= 10_000, {
+    message: 'Pagination exceeds the Elasticsearch result window; refine the search filters',
+    path: ['page'],
+  })
   .transform((data) => ({
     q: data.q,
     recipient: data.recipient,
@@ -90,6 +112,12 @@ export const searchEmailsQuerySchema = z
     dateField: data.dateField,
     dateFrom: data.dateFrom,
     dateTo: data.dateTo,
+    scheduledFrom: data.scheduledFrom,
+    scheduledTo: data.scheduledTo,
+    sentFrom: data.sentFrom,
+    sentTo: data.sentTo,
+    createdFrom: data.createdFrom,
+    createdTo: data.createdTo,
     page: data.page,
     limit: data.limit,
     sortBy: data.sortBy ?? (data.q ? 'relevance' : 'scheduledAt'),

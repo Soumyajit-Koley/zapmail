@@ -1,28 +1,30 @@
 /**
- * Atomic Redis Lua reservation script for distributed per-sender & per-campaign rate limiting.
+ * Atomic distributed reservation for a sender and campaign.
  *
- * KEYS[1]: sender state hash         {prefix}:rl:{senderId}:state
- * KEYS[2]: sender reserved ZSET      {prefix}:rl:{senderId}:reserved
- * KEYS[3]: campaign state hash       {prefix}:rl:{senderId}:campaign:{campaignId}:state
+ * All keys use the senderId Redis Cluster hash tag, so the multi-key script is
+ * atomic on both standalone Redis and Redis Cluster.
  *
- * ARGV[1]: emailId
- * ARGV[2]: effectiveSenderHourlyLimit
- * ARGV[3]: effectiveCampaignHourlyLimit
- * ARGV[4]: effectiveSpacingMs
- * ARGV[5]: spacingGuardMs
+ * KEYS[1] sender state hash
+ * KEYS[2] sender reservation ZSET (emailId -> windowStartMs)
+ * KEYS[3] campaign state hash
+ * KEYS[4] reservation owner hash (emailId -> execution token)
+ * KEYS[5] reservation lease hash (emailId -> lease expiry epoch ms)
+ * KEYS[6] reservation status hash (emailId -> LEASED | COMMITTED)
+ * KEYS[7] per-email deferred-until hash
+ * KEYS[8] per-email deferred-reason hash
  *
- * Returns 11-element tuple:
- *  [1]  allowed (1 | 0)
- *  [2]  reason ('ALLOWED' | 'ALREADY_RESERVED' | 'SENDER_HOURLY_LIMIT' | 'CAMPAIGN_HOURLY_LIMIT' | 'MIN_DELAY_SPACING')
- *  [3]  nowMs (authoritative Redis server epoch ms)
- *  [4]  windowStartMs (UTC hour start ms)
- *  [5]  windowEndMs (UTC hour end ms)
- *  [6]  retryAtMs (0 when allowed; deterministic next slot ms when deferred)
- *  [7]  currentCount (count for the governing counter)
- *  [8]  limitValue (limit for the governing counter)
- *  [9]  shouldEmitEvent (1 only on FIRST exhaustion per window, else 0)
- *  [10] senderCount (sender counter in current window)
- *  [11] campaignCount (campaign counter in current window)
+ * ARGV[1] emailId
+ * ARGV[2] reservationToken
+ * ARGV[3] sender hourly limit
+ * ARGV[4] campaign hourly limit
+ * ARGV[5] effective sender spacing ms
+ * ARGV[6] spacing guard ms
+ * ARGV[7] rate-limit window ms (fixed UTC epoch-aligned window)
+ * ARGV[8] reservation lease ms
+ *
+ * Returns 13 values:
+ * allowed, reason, now, windowStart, windowEnd, retryAt, currentCount,
+ * limitValue, shouldEmitEvent, senderCount, campaignCount, alreadyReserved, reservationOwnerToken
  */
 export const RESERVE_EMAIL_SLOT_LUA = `
 if redis.replicate_commands then
@@ -32,32 +34,59 @@ end
 local senderStateKey = KEYS[1]
 local reservedSetKey = KEYS[2]
 local campaignStateKey = KEYS[3]
+local reservationOwnerKey = KEYS[4]
+local reservationLeaseKey = KEYS[5]
+local reservationStatusKey = KEYS[6]
+local deferredUntilKey = KEYS[7]
+local deferredReasonKey = KEYS[8]
 
 local emailId = ARGV[1]
-local senderLimit = tonumber(ARGV[2])
-local campaignLimit = tonumber(ARGV[3])
-local spacingMs = tonumber(ARGV[4])
-local guardMs = tonumber(ARGV[5]) or 50
+local reservationToken = ARGV[2]
+local senderLimit = tonumber(ARGV[3])
+local campaignLimit = tonumber(ARGV[4])
+local spacingMs = tonumber(ARGV[5])
+local guardMs = tonumber(ARGV[6]) or 50
+local windowMs = tonumber(ARGV[7]) or 3600000
+local reservationLeaseMs = tonumber(ARGV[8]) or 180000
 
-local HOUR_MS = 3600000
-local STATE_TTL_MS = 7200000
-local RESERVED_TTL_MS = 86400000
+local STATE_TTL_MS = math.max(windowMs * 3, 86400000)
 
--- 1. Authoritative Redis server time (zero multi-worker clock skew)
 local timeArr = redis.call('TIME')
 local nowMs = (tonumber(timeArr[1]) * 1000) + math.floor(tonumber(timeArr[2]) / 1000)
-local windowStartMs = math.floor(nowMs / HOUR_MS) * HOUR_MS
-local windowEndMs = windowStartMs + HOUR_MS
+local windowStartMs = math.floor(nowMs / windowMs) * windowMs
+local windowEndMs = windowStartMs + windowMs
 
--- 2. Roll over sender hourly window when UTC hour advances
---    (preserves next_allowed_ms across hour boundaries so spacing still holds)
+local function extendTtl(key, horizonMs)
+  local desiredTtl = math.max(STATE_TTL_MS, (tonumber(horizonMs) or nowMs) - nowMs + windowMs)
+  local currentTtl = redis.call('PTTL', key)
+  if currentTtl < desiredTtl then
+    redis.call('PEXPIRE', key, desiredTtl)
+  end
+end
+
+local function response(allowed, reason, retryAtMs, currentCount, limitValue, shouldEmit, senderCount, campaignCount, alreadyReserved, reservationOwnerToken)
+  return {
+    allowed,
+    reason,
+    nowMs,
+    windowStartMs,
+    windowEndMs,
+    retryAtMs or 0,
+    currentCount or 0,
+    limitValue or 0,
+    shouldEmit or 0,
+    senderCount or 0,
+    campaignCount or 0,
+    alreadyReserved or 0,
+    reservationOwnerToken or ''
+  }
+end
+
+-- Align each counter to the configured fixed UTC window. Pacing cursors are
+-- deliberately retained across window boundaries so a rollover cannot violate
+-- the sender's minimum spacing.
 local storedSenderWindow = tonumber(redis.call('HGET', senderStateKey, 'window_start_ms')) or 0
-local senderCount = 0
-local senderDeferredSeq = 0
-if storedSenderWindow == windowStartMs then
-  senderCount = tonumber(redis.call('HGET', senderStateKey, 'count')) or 0
-  senderDeferredSeq = tonumber(redis.call('HGET', senderStateKey, 'deferred_seq')) or 0
-else
+if storedSenderWindow ~= windowStartMs then
   redis.call('HSET', senderStateKey,
     'window_start_ms', windowStartMs,
     'count', 0,
@@ -65,14 +94,8 @@ else
   )
 end
 
--- 3. Roll over campaign hourly window when UTC hour advances
 local storedCampaignWindow = tonumber(redis.call('HGET', campaignStateKey, 'window_start_ms')) or 0
-local campaignCount = 0
-local campaignDeferredSeq = 0
-if storedCampaignWindow == windowStartMs then
-  campaignCount = tonumber(redis.call('HGET', campaignStateKey, 'count')) or 0
-  campaignDeferredSeq = tonumber(redis.call('HGET', campaignStateKey, 'deferred_seq')) or 0
-else
+if storedCampaignWindow ~= windowStartMs then
   redis.call('HSET', campaignStateKey,
     'window_start_ms', windowStartMs,
     'count', 0,
@@ -80,144 +103,215 @@ else
   )
 end
 
--- 4. Idempotency check: prevent duplicate rate-limit reservations for the same emailId
+local senderCount = tonumber(redis.call('HGET', senderStateKey, 'count')) or 0
+local campaignCount = tonumber(redis.call('HGET', campaignStateKey, 'count')) or 0
+
+-- Reuse a reservation for the same email instead of consuming another hourly
+-- slot. A committed reservation represents the already-counted send attempt.
+-- A leased reservation can only be taken over after its owner lease expires.
 local existingWindowScore = redis.call('ZSCORE', reservedSetKey, emailId)
-if existingWindowScore and tonumber(existingWindowScore) == windowStartMs then
-  return {
-    1,
-    'ALREADY_RESERVED',
-    nowMs,
-    windowStartMs,
-    windowEndMs,
-    0,
-    senderCount,
-    senderLimit,
-    0,
-    senderCount,
-    campaignCount
-  }
+if existingWindowScore then
+  local existingWindow = tonumber(existingWindowScore)
+  if existingWindow == windowStartMs then
+    local existingOwner = redis.call('HGET', reservationOwnerKey, emailId)
+    local existingStatus = redis.call('HGET', reservationStatusKey, emailId)
+    local existingLeaseUntil = tonumber(redis.call('HGET', reservationLeaseKey, emailId)) or 0
+
+    if existingStatus == 'COMMITTED' or not existingStatus then
+      -- A reservation created by an older version has no owner metadata; treat
+      -- it as committed so an upgrade cannot accidentally release a used slot.
+      redis.call('HSET', reservationStatusKey, emailId, 'COMMITTED')
+      local committedOwner = existingOwner or reservationToken
+      redis.call('HSET', reservationOwnerKey, emailId, committedOwner)
+      redis.call('HDEL', reservationLeaseKey, emailId)
+      extendTtl(reservedSetKey, nowMs + STATE_TTL_MS)
+      extendTtl(reservationOwnerKey, nowMs + STATE_TTL_MS)
+      extendTtl(reservationStatusKey, nowMs + STATE_TTL_MS)
+      return response(1, 'ALREADY_RESERVED', 0, senderCount, senderLimit, 0, senderCount, campaignCount, 1, committedOwner)
+    end
+
+    if existingOwner == reservationToken then
+      -- Idempotent retry after a client-side Redis timeout: the same execution
+      -- gets the exact reservation without incrementing either counter.
+      if existingStatus == 'LEASED' then
+        redis.call('HSET', reservationLeaseKey, emailId, nowMs + reservationLeaseMs)
+      end
+      return response(1, 'ALREADY_RESERVED', 0, senderCount, senderLimit, 0, senderCount, campaignCount, 1, reservationToken)
+    end
+
+    if existingStatus == 'LEASED' and existingLeaseUntil > nowMs then
+      return response(0, 'RESERVATION_HELD', existingLeaseUntil + guardMs, senderCount, senderLimit, 0, senderCount, campaignCount, 0)
+    end
+
+    -- The old pre-claim reservation lease expired. Transfer ownership without
+    -- incrementing the slot count: the email still has one reserved slot.
+    redis.call('HSET', reservationOwnerKey, emailId, reservationToken)
+    redis.call('HSET', reservationLeaseKey, emailId, nowMs + reservationLeaseMs)
+    redis.call('HSET', reservationStatusKey, emailId, 'LEASED')
+    extendTtl(reservationLeaseKey, nowMs + reservationLeaseMs + windowMs)
+    return response(1, 'ALREADY_RESERVED', 0, senderCount, senderLimit, 0, senderCount, campaignCount, 1, reservationToken)
+  end
+
+  -- A reservation from a previous window no longer consumes the current
+  -- window's quota and must be replaced with a new reservation if retried.
+  redis.call('ZREM', reservedSetKey, emailId)
+  redis.call('HDEL', reservationOwnerKey, emailId)
+  redis.call('HDEL', reservationLeaseKey, emailId)
+  redis.call('HDEL', reservationStatusKey, emailId)
 end
 
--- 5. Enforce shared per-sender hourly quota across ALL concurrent campaigns
+-- An email already deferred by this limiter reuses its assigned slot. It does
+-- not keep extending its own deadline or consume another deferred sequence.
+local existingDeferredAt = tonumber(redis.call('HGET', deferredUntilKey, emailId))
+local assignedDeferredSlot = false
+if existingDeferredAt then
+  if existingDeferredAt > nowMs then
+    local existingReason = redis.call('HGET', deferredReasonKey, emailId) or 'MIN_DELAY_SPACING'
+    local currentCount = senderCount
+    local limitValue = senderLimit
+    if existingReason == 'CAMPAIGN_HOURLY_LIMIT' then
+      currentCount = campaignCount
+      limitValue = campaignLimit
+    end
+    return response(0, existingReason, existingDeferredAt, currentCount, limitValue, 0, senderCount, campaignCount, 0)
+  end
+  assignedDeferredSlot = true
+  redis.call('HDEL', deferredUntilKey, emailId)
+  redis.call('HDEL', deferredReasonKey, emailId)
+end
+
+local stepMs = math.max(spacingMs, 100) + guardMs
+
+-- Per-sender quota is shared across all campaigns belonging to this sender.
 if senderCount >= senderLimit then
   local notifiedWindow = tonumber(redis.call('HGET', senderStateKey, 'notified_window_ms')) or 0
   local shouldEmit = 0
   if notifiedWindow ~= windowStartMs then
-    redis.call('HSET', senderStateKey, 'notified_window_ms', windowStartMs)
+    redis.call('HSET', senderStateKey,
+      'notified_window_ms', windowStartMs,
+      'notification_owner_token', reservationToken
+    )
     shouldEmit = 1
   end
 
-  local stepMs = math.max(spacingMs, 100) + guardMs
-  local retryAtMs = windowEndMs + (senderDeferredSeq * stepMs) + guardMs
-  redis.call('HSET', senderStateKey, 'deferred_seq', senderDeferredSeq + 1)
-  redis.call('PEXPIRE', senderStateKey, STATE_TTL_MS)
+  local deferredSeq = tonumber(redis.call('HGET', senderStateKey, 'deferred_seq')) or 0
+  local baseRetryAtMs = windowEndMs + (deferredSeq * stepMs) + guardMs
+  local currentCursor = tonumber(redis.call('HGET', senderStateKey, 'defer_cursor_ms')) or 0
+  local retryAtMs = math.max(baseRetryAtMs, currentCursor + stepMs)
+  redis.call('HSET', senderStateKey, 'deferred_seq', deferredSeq + 1)
+  redis.call('HSET', deferredUntilKey, emailId, retryAtMs)
+  redis.call('HSET', deferredReasonKey, emailId, 'SENDER_HOURLY_LIMIT')
+  redis.call('HSET', senderStateKey, 'defer_cursor_ms', retryAtMs)
 
-  return {
-    0,
-    'SENDER_HOURLY_LIMIT',
-    nowMs,
-    windowStartMs,
-    windowEndMs,
-    retryAtMs,
-    senderCount,
-    senderLimit,
-    shouldEmit,
-    senderCount,
-    campaignCount
-  }
+  extendTtl(senderStateKey, retryAtMs + windowMs)
+  extendTtl(deferredUntilKey, retryAtMs + windowMs)
+  extendTtl(deferredReasonKey, retryAtMs + windowMs)
+  return response(0, 'SENDER_HOURLY_LIMIT', retryAtMs, senderCount, senderLimit, shouldEmit, senderCount, campaignCount, 0)
 end
 
--- 6. Enforce per-campaign hourly quota (capped by effectiveSenderHourlyLimit)
+-- Optional campaign quota remains bounded by the sender quota.
 if campaignCount >= campaignLimit then
   local notifiedCampaignWindow = tonumber(redis.call('HGET', campaignStateKey, 'notified_window_ms')) or 0
   local shouldEmit = 0
   if notifiedCampaignWindow ~= windowStartMs then
-    redis.call('HSET', campaignStateKey, 'notified_window_ms', windowStartMs)
+    redis.call('HSET', campaignStateKey,
+      'notified_window_ms', windowStartMs,
+      'notification_owner_token', reservationToken
+    )
     shouldEmit = 1
   end
 
-  local stepMs = math.max(spacingMs, 100) + guardMs
-  local retryAtMs = windowEndMs + (campaignDeferredSeq * stepMs) + guardMs
-  redis.call('HSET', campaignStateKey, 'deferred_seq', campaignDeferredSeq + 1)
-  redis.call('PEXPIRE', campaignStateKey, STATE_TTL_MS)
+  local deferredSeq = tonumber(redis.call('HGET', campaignStateKey, 'deferred_seq')) or 0
+  local baseRetryAtMs = windowEndMs + (deferredSeq * stepMs) + guardMs
+  local currentCursor = tonumber(redis.call('HGET', senderStateKey, 'defer_cursor_ms')) or 0
+  local retryAtMs = math.max(baseRetryAtMs, currentCursor + stepMs)
+  redis.call('HSET', campaignStateKey, 'deferred_seq', deferredSeq + 1)
+  redis.call('HSET', deferredUntilKey, emailId, retryAtMs)
+  redis.call('HSET', deferredReasonKey, emailId, 'CAMPAIGN_HOURLY_LIMIT')
+  redis.call('HSET', senderStateKey, 'defer_cursor_ms', retryAtMs)
 
-  return {
-    0,
-    'CAMPAIGN_HOURLY_LIMIT',
-    nowMs,
-    windowStartMs,
-    windowEndMs,
-    retryAtMs,
-    campaignCount,
-    campaignLimit,
-    shouldEmit,
-    senderCount,
-    campaignCount
-  }
+  extendTtl(campaignStateKey, retryAtMs + windowMs)
+  extendTtl(senderStateKey, retryAtMs + windowMs)
+  extendTtl(deferredUntilKey, retryAtMs + windowMs)
+  extendTtl(deferredReasonKey, retryAtMs + windowMs)
+  return response(0, 'CAMPAIGN_HOURLY_LIMIT', retryAtMs, campaignCount, campaignLimit, shouldEmit, senderCount, campaignCount, 0)
 end
 
--- 7. Enforce minimum inter-send spacing per sender using an order-preserving pacing cursor
 local nextAllowedMs = tonumber(redis.call('HGET', senderStateKey, 'next_allowed_ms')) or 0
-if spacingMs > 0 and nowMs < nextAllowedMs then
-  local deferCursorMs = tonumber(redis.call('HGET', senderStateKey, 'defer_cursor_ms')) or 0
-  local targetMs
-  if deferCursorMs < nextAllowedMs then
-    targetMs = nextAllowedMs + guardMs
-  else
-    targetMs = deferCursorMs + spacingMs + guardMs
+local deferCursorMs = tonumber(redis.call('HGET', senderStateKey, 'defer_cursor_ms')) or 0
+
+if spacingMs > 0 then
+  if assignedDeferredSlot then
+    -- This email already owns an earlier FIFO slot. Do not push it behind later
+    -- queued slots merely because their cursor is further in the future.
+    if nowMs < nextAllowedMs then
+      local retryAtMs = nextAllowedMs + guardMs
+      redis.call('HSET', deferredUntilKey, emailId, retryAtMs)
+      redis.call('HSET', deferredReasonKey, emailId, 'MIN_DELAY_SPACING')
+      redis.call('HSET', senderStateKey, 'defer_cursor_ms', math.max(deferCursorMs, retryAtMs))
+      extendTtl(senderStateKey, retryAtMs + windowMs)
+      extendTtl(deferredUntilKey, retryAtMs + windowMs)
+      extendTtl(deferredReasonKey, retryAtMs + windowMs)
+      return response(0, 'MIN_DELAY_SPACING', retryAtMs, senderCount, senderLimit, 0, senderCount, campaignCount, 0)
+    end
+  elseif nowMs < math.max(nextAllowedMs, deferCursorMs) then
+    local retryAtMs
+    if deferCursorMs > nextAllowedMs then
+      retryAtMs = deferCursorMs + spacingMs + guardMs
+    else
+      retryAtMs = nextAllowedMs + guardMs
+    end
+    redis.call('HSET', senderStateKey, 'defer_cursor_ms', retryAtMs)
+    redis.call('HSET', deferredUntilKey, emailId, retryAtMs)
+    redis.call('HSET', deferredReasonKey, emailId, 'MIN_DELAY_SPACING')
+    extendTtl(senderStateKey, retryAtMs + windowMs)
+    extendTtl(deferredUntilKey, retryAtMs + windowMs)
+    extendTtl(deferredReasonKey, retryAtMs + windowMs)
+    return response(0, 'MIN_DELAY_SPACING', retryAtMs, senderCount, senderLimit, 0, senderCount, campaignCount, 0)
   end
-
-  redis.call('HSET', senderStateKey, 'defer_cursor_ms', targetMs)
-  redis.call('PEXPIRE', senderStateKey, STATE_TTL_MS)
-
-  return {
-    0,
-    'MIN_DELAY_SPACING',
-    nowMs,
-    windowStartMs,
-    windowEndMs,
-    targetMs,
-    senderCount,
-    senderLimit,
-    0,
-    senderCount,
-    campaignCount
-  }
 end
 
--- 8. Atomically reserve the slot across sender + campaign + idempotency set
+-- A new slot is counted once. The short lease protects the gap between Redis
+-- reservation and the PostgreSQL claim; the worker commits it after claiming.
 local nextSenderCount = senderCount + 1
 local nextCampaignCount = campaignCount + 1
-local newNextAllowedMs = nowMs + spacingMs
-
+local leaseUntilMs = nowMs + reservationLeaseMs
 redis.call('HSET', senderStateKey,
   'window_start_ms', windowStartMs,
   'count', nextSenderCount,
-  'next_allowed_ms', newNextAllowedMs
+  'next_allowed_ms', nowMs + spacingMs
 )
-redis.call('PEXPIRE', senderStateKey, STATE_TTL_MS)
-
+if deferCursorMs <= nowMs then
+  redis.call('HDEL', senderStateKey, 'defer_cursor_ms')
+end
 redis.call('HSET', campaignStateKey,
   'window_start_ms', windowStartMs,
   'count', nextCampaignCount
 )
-redis.call('PEXPIRE', campaignStateKey, STATE_TTL_MS)
-
 redis.call('ZADD', reservedSetKey, windowStartMs, emailId)
-redis.call('ZREMRANGEBYSCORE', reservedSetKey, '-inf', windowStartMs - RESERVED_TTL_MS)
-redis.call('PEXPIRE', reservedSetKey, RESERVED_TTL_MS)
+redis.call('HSET', reservationOwnerKey, emailId, reservationToken)
+redis.call('HSET', reservationLeaseKey, emailId, leaseUntilMs)
+redis.call('HSET', reservationStatusKey, emailId, 'LEASED')
+redis.call('HDEL', deferredUntilKey, emailId)
+redis.call('HDEL', deferredReasonKey, emailId)
 
-return {
+extendTtl(senderStateKey, nowMs + STATE_TTL_MS)
+extendTtl(campaignStateKey, nowMs + STATE_TTL_MS)
+extendTtl(reservedSetKey, nowMs + STATE_TTL_MS)
+extendTtl(reservationOwnerKey, nowMs + STATE_TTL_MS)
+extendTtl(reservationLeaseKey, leaseUntilMs + windowMs)
+extendTtl(reservationStatusKey, nowMs + STATE_TTL_MS)
+
+return response(
   1,
-  'ALLOWED',
-  nowMs,
-  windowStartMs,
-  windowEndMs,
+  assignedDeferredSlot and 'ALREADY_RESERVED' or 'ALLOWED',
   0,
   nextSenderCount,
   senderLimit,
   0,
   nextSenderCount,
-  nextCampaignCount
-}
+  nextCampaignCount,
+  assignedDeferredSlot and 1 or 0,
+  reservationToken
+)
 `;

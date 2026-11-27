@@ -127,16 +127,16 @@ export function AddSenderDialog({
         onSubmit={(event) => void handleSubmit(event)}
         className="space-y-3 px-5 pb-2"
       >
-        <p className="text-[12px] leading-5 text-[var(--zm-text-muted)]">
+        {/* <p className="text-[12px] leading-5 text-[var(--zm-text-muted)]">
           Add the Google address as an SMTP sender. Gmail usually requires an
           app password with 2-Step Verification enabled; do not use your normal
           Google password. Gmail SMTP uses smtp.gmail.com on port 465 with TLS.
-        </p>
+        </p> */}
 
         {onCreateDemo ? (
           <div className="rounded-[var(--zm-radius-md)] bg-[var(--zm-bg-surface-subtle)] p-3">
             <p className="mb-2 text-[12px] text-[var(--zm-text-secondary)]">
-              For UI testing only. This creates a clearly marked, non-sendable
+              For UI testing only. This creates non-sendable
               backend demo and does not store the password above.
             </p>
             <Button
@@ -185,10 +185,10 @@ export function AddSenderDialog({
           onChange={(event) => setSmtpPassword(event.target.value)}
         />
 
-        <p className="text-[11.5px] leading-5 text-[var(--zm-text-muted)]">
+        {/* <p className="text-[11.5px] leading-5 text-[var(--zm-text-muted)]">
           The backend verifies the connection and stores SMTP credentials
           encrypted. They are not saved in this browser.
-        </p>
+        </p> */}
 
         {error ? (
           <p role="alert" className="text-[12px] text-[var(--zm-color-danger)]">

@@ -19,15 +19,24 @@ function getOAuthCallbackPath(): string {
   return new URL(env.GOOGLE_CALLBACK_URL).pathname;
 }
 
+function buildOAuthTransactionCookieOptions(maxAgeMs?: number) {
+  return {
+    ...buildSessionCookieOptions(maxAgeMs),
+    sameSite: env.SESSION_COOKIE_SAME_SITE === 'none' ? 'none' as const : 'lax' as const,
+    path: getOAuthCallbackPath(),
+  };
+}
+
 function setOAuthTransactionCookie(
   res: Response,
   txBindingToken: string,
   ttlSeconds: number,
 ): void {
-  res.cookie(env.OAUTH_TX_COOKIE_NAME, txBindingToken, {
-    ...buildSessionCookieOptions(ttlSeconds * 1000),
-    path: getOAuthCallbackPath(),
-  });
+  res.cookie(
+    env.OAUTH_TX_COOKIE_NAME,
+    txBindingToken,
+    buildOAuthTransactionCookieOptions(ttlSeconds * 1000),
+  );
 }
 
 export async function initiateGoogleAuth(req: Request, res: Response): Promise<void> {
@@ -54,10 +63,7 @@ export async function handleGoogleCallback(req: Request, res: Response): Promise
   const state = typeof req.query.state === 'string' ? req.query.state : undefined;
   const txBindingCookie = req.cookies?.[env.OAUTH_TX_COOKIE_NAME] as string | undefined;
 
-  res.clearCookie(env.OAUTH_TX_COOKIE_NAME, {
-    ...buildSessionCookieOptions(),
-    path: getOAuthCallbackPath(),
-  });
+  res.clearCookie(env.OAUTH_TX_COOKIE_NAME, buildOAuthTransactionCookieOptions());
 
   if (oauthError) {
     logger.warn({ oauthError, requestId: req.requestId }, 'Google OAuth returned error');

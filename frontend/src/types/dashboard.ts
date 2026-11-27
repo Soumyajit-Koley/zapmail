@@ -1,4 +1,4 @@
-export type DashboardTabKey = 'scheduled' | 'sent' | 'archive';
+export type DashboardTabKey = 'scheduled' | 'sent' | 'archive' | 'settings';
 
 export interface DashboardNavItemConfig {
   key: DashboardTabKey;
@@ -11,6 +11,7 @@ export interface DashboardCounts {
   scheduled?: number;
   sent?: number;
   archive?: number;
+  settings?: number;
 }
 
 export interface DashboardFilterState {

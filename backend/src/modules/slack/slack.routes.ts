@@ -1,6 +1,7 @@
+import { TenantRole } from '@prisma/client';
 import { Router } from 'express';
 import { requireAuth } from '../../middleware/authenticate';
-import { requireTenantAccess } from '../../middleware/authorizeTenant';
+import { requireRoles, requireTenantAccess } from '../../middleware/authorizeTenant';
 import { requireCsrfProtection } from '../../middleware/csrfProtection';
 import { asyncHandler } from '../../utils/asyncHandler';
 import {
@@ -16,6 +17,7 @@ slackRouter.get(
   '/connect',
   requireAuth,
   requireTenantAccess,
+  requireRoles(TenantRole.OWNER, TenantRole.ADMIN),
   asyncHandler(connectSlackController),
 );
 
@@ -32,6 +34,7 @@ slackRouter.delete(
   '/disconnect',
   requireAuth,
   requireTenantAccess,
+  requireRoles(TenantRole.OWNER, TenantRole.ADMIN),
   requireCsrfProtection,
   asyncHandler(disconnectSlackController),
 );

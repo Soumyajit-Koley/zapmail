@@ -1,5 +1,6 @@
 import request from 'supertest';
 import { describe, expect, it, vi } from 'vitest';
+import { env } from '../src/config/env';
 import { sha256Hex } from '../src/utils/crypto';
 
 const mockResolveSessionContext = vi.fn();
@@ -79,14 +80,21 @@ describe('Google OAuth & Tenant Authorization Security', () => {
       ttlSeconds: 600,
     });
 
-    const res = await request(app).get('/api/auth/google/url?returnTo=%2Fdashboard');
+    const originalSameSite = env.SESSION_COOKIE_SAME_SITE;
+    env.SESSION_COOKIE_SAME_SITE = 'strict';
+    try {
+      const res = await request(app).get('/api/auth/google/url?returnTo=%2Fdashboard');
 
-    expect(res.status).toBe(200);
-    expect(res.body.data.authorizationUrl).toContain('https://accounts.google.com/');
-    expect(res.headers['set-cookie'][0]).toContain(
-      'Path=/api/v1/auth/google/callback',
-    );
-    expect(mockCreateGoogleAuthorizationRequest).toHaveBeenCalledWith('/dashboard');
+      expect(res.status).toBe(200);
+      expect(res.body.data.authorizationUrl).toContain('https://accounts.google.com/');
+      expect(res.headers['set-cookie'][0]).toContain(
+        'Path=/api/v1/auth/google/callback',
+      );
+      expect(res.headers['set-cookie'][0]).toContain('SameSite=Lax');
+      expect(mockCreateGoogleAuthorizationRequest).toHaveBeenCalledWith('/dashboard');
+    } finally {
+      env.SESSION_COOKIE_SAME_SITE = originalSameSite;
+    }
   });
 
   it('GET /api/auth/me returns a frontend-compatible user and CSRF token', async () => {

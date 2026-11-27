@@ -9,6 +9,7 @@ export {
 export {
   EMAIL_DISPATCH_JOB_NAME,
   buildEmailBullJobId,
+  calculateEmailJobDelayMs,
   closeEmailDispatchQueue,
   emailDispatchQueue,
   enqueueEmailJobsBulk,

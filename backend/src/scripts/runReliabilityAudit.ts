@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { EmailStatus, SenderStatus, TenantRole } from '@prisma/client';
 import nodemailer from 'nodemailer';
+import type { Job } from 'bullmq';
 import { closeElasticsearchClient, getElasticsearchClient } from '../config/elasticsearch';
 import { env } from '../config/env';
 import { checkRedisHealth, connectRedis, disconnectRedis } from '../config/redis';
@@ -23,7 +24,9 @@ import {
   syncEmailsToElasticsearch,
 } from '../modules/search';
 import { createTenantSender, senderTransportPool } from '../modules/senders';
-import { reconcileMissingDelayedJobs } from '../modules/workers';
+import { processEmailDispatchJob, reconcileMissingDelayedJobs } from '../modules/workers';
+import type { EmailWorkerJobResult } from '../modules/workers/email.processor';
+import type { EmailDispatchJobPayload } from '../modules/queue';
 
 interface CheckResult {
   name: string;
@@ -45,6 +48,7 @@ async function main(): Promise<void> {
   const results: CheckResult[] = [];
   let auditTenantId: string | null = null;
   let auditUserId: string | null = null;
+  const auditBullJobIds = new Set<string>();
 
   const record = (name: string, passed: boolean, details: string) => {
     results.push({ name, passed, details });
@@ -88,24 +92,42 @@ async function main(): Promise<void> {
       data: { tenantId: tenant.id, userId: user.id, role: TenantRole.OWNER },
     });
 
-    // 4. Real Ethereal SMTP Provisioning & Verification
-    const ethereal = await nodemailer.createTestAccount();
-    const sender = await createTenantSender(tenant.id, {
-      email: ethereal.user,
-      displayName: 'Audit Ethereal Sender',
-      smtpHost: ethereal.smtp.host,
-      smtpPort: ethereal.smtp.port,
-      smtpSecure: ethereal.smtp.secure,
-      smtpUsername: ethereal.user,
-      smtpPassword: ethereal.pass,
+    // 4. Provision two independent Ethereal SMTP accounts and verify tenant isolation.
+    const etherealA = await nodemailer.createTestAccount();
+    const senderA = await createTenantSender(tenant.id, {
+      email: etherealA.user,
+      displayName: 'Audit Ethereal Sender A',
+      smtpHost: etherealA.smtp.host,
+      smtpPort: etherealA.smtp.port,
+      smtpSecure: etherealA.smtp.secure,
+      smtpUsername: etherealA.user,
+      smtpPassword: etherealA.pass,
       hourlyLimit: 5,
-      minDelayMs: 2000,
+      minDelayMs: 0,
       isDefault: true,
     });
+
+    const etherealB = await nodemailer.createTestAccount();
+    const senderB = await createTenantSender(tenant.id, {
+      email: etherealB.user,
+      displayName: 'Audit Ethereal Sender B',
+      smtpHost: etherealB.smtp.host,
+      smtpPort: etherealB.smtp.port,
+      smtpSecure: etherealB.smtp.secure,
+      smtpUsername: etherealB.user,
+      smtpPassword: etherealB.pass,
+      hourlyLimit: 5,
+      minDelayMs: 0,
+      isDefault: false,
+    });
+
     record(
-      '4. Multi-sender Ethereal SMTP provisioning & verification',
-      sender.status === SenderStatus.ACTIVE,
-      `senderId=${sender.id}`,
+      '4. Multiple independent Ethereal SMTP accounts provisioned and verified',
+      senderA.status === SenderStatus.ACTIVE &&
+        senderB.status === SenderStatus.ACTIVE &&
+        senderA.id !== senderB.id &&
+        senderA.email !== senderB.email,
+      `senderA=${senderA.id} (${senderA.email}), senderB=${senderB.id} (${senderB.email})`,
     );
 
     // 5. TEST 1 + TEST 3: Future Email Scheduling + Idempotency Replay
@@ -116,7 +138,7 @@ async function main(): Promise<void> {
       userId: user.id,
       idempotencyKey: idemKey,
       input: {
-        senderId: sender.id,
+        senderId: senderA.id,
         recipients: ['Recipient1@Example.com', 'recipient1@example.com', 'recipient2@example.com'],
         subject: `Audit Future Email ${suffix}`,
         bodyHtml: '<p>Audit future body</p>',
@@ -129,12 +151,16 @@ async function main(): Promise<void> {
       uploadedFiles: [],
     });
 
+    for (const emailId of firstSchedule.data.emailIds) {
+      auditBullJobIds.add(`email-${emailId}`);
+    }
+
     const replaySchedule = await scheduleEmailCampaign({
       tenantId: tenant.id,
       userId: user.id,
       idempotencyKey: idemKey,
       input: {
-        senderId: sender.id,
+        senderId: senderA.id,
         recipients: ['Recipient1@Example.com', 'recipient1@example.com', 'recipient2@example.com'],
         subject: `Audit Future Email ${suffix}`,
         bodyHtml: '<p>Audit future body</p>',
@@ -189,6 +215,7 @@ async function main(): Promise<void> {
         senderId: burstSenderId,
         campaignId: burstCampaignId,
         emailId: crypto.randomUUID(),
+        reservationToken: crypto.randomUUID(),
         senderHourlyLimit: 5,
         senderMinDelayMs: 0,
         campaignHourlyLimit: 5,
@@ -207,7 +234,103 @@ async function main(): Promise<void> {
       `allowed=${allowedCount}, deferred=${deferredCount}, quotaEventsEmitted=${firstEventEmitted}`,
     );
 
-    // 8. TEST 11: Elasticsearch Indexing & Tenant-Isolated Search
+    // 8. Real SMTP delivery through both persisted sender identities. The processor
+    // used here is the same function registered by the BullMQ email worker.
+    const deliveryCampaigns = await Promise.all(
+      [senderA, senderB].map((sender, index) =>
+        scheduleEmailCampaign({
+          tenantId: tenant.id,
+          userId: user.id,
+          idempotencyKey: `audit-smtp-${index}-${suffix}`,
+          input: {
+            senderId: sender.id,
+            recipients: [`audit-recipient-${index}-${suffix}@example.com`],
+            subject: `Ethereal multi-sender verification ${index + 1} ${suffix}`,
+            bodyHtml: `<p>SMTP sender verification ${index + 1}</p>`,
+            bodyText: `SMTP sender verification ${index + 1}`,
+            startAt: new Date(Date.now() - 5_000),
+            delayBetweenEmailsMs: 0,
+            hourlyLimit: 5,
+            attachmentIds: [],
+          },
+          uploadedFiles: [],
+        }),
+      ),
+    );
+
+    const deliveryChecks: Array<{
+      senderId: string;
+      senderEmail: string;
+      emailId: string;
+      status: EmailStatus;
+      messageId: string | null;
+      previewUrl: string | null;
+    }> = [];
+
+    for (let index = 0; index < deliveryCampaigns.length; index += 1) {
+      const sender = index === 0 ? senderA : senderB;
+      const emailId = deliveryCampaigns[index].data.emailIds[0];
+      const bullJobId = `email-${emailId}`;
+      auditBullJobIds.add(bullJobId);
+
+      await reconcileMissingDelayedJobs('audit-live-multi-sender');
+      const job = await emailDispatchQueue.getJob(bullJobId);
+      if (!job) {
+        throw new Error(`BullMQ job ${bullJobId} was not created for SMTP verification`);
+      }
+
+      await processEmailDispatchJob(
+        job as unknown as Job<EmailDispatchJobPayload, EmailWorkerJobResult, string>,
+        undefined,
+        `audit-live-smtp-${index}-${suffix}`,
+      );
+
+      const emailRecord = await prisma.emailMessage.findUnique({
+        where: { tenantId_id: { tenantId: tenant.id, id: emailId } },
+        select: {
+          id: true,
+          senderId: true,
+          status: true,
+          messageId: true,
+          etherealPreviewUrl: true,
+        },
+      });
+
+      deliveryChecks.push({
+        senderId: sender.id,
+        senderEmail: sender.email,
+        emailId,
+        status: emailRecord?.status ?? EmailStatus.FAILED,
+        messageId: emailRecord?.messageId ?? null,
+        previewUrl: emailRecord?.etherealPreviewUrl ?? null,
+      });
+
+      if (
+        !emailRecord ||
+        emailRecord.senderId !== sender.id ||
+        emailRecord.status !== EmailStatus.SENT ||
+        !emailRecord.messageId ||
+        !emailRecord.etherealPreviewUrl
+      ) {
+        throw new Error(`Ethereal delivery did not complete for persisted sender ${sender.id}`);
+      }
+    }
+
+    record(
+      '8. Actual Ethereal SMTP delivery for two distinct sender identities',
+      deliveryChecks.length === 2 &&
+        deliveryChecks[0].senderId !== deliveryChecks[1].senderId &&
+        deliveryChecks[0].senderEmail !== deliveryChecks[1].senderEmail &&
+        deliveryChecks.every((check) => check.status === EmailStatus.SENT && check.previewUrl),
+      deliveryChecks
+        .map(
+          (check) =>
+            `sender=${check.senderEmail}, messageId=${check.messageId}, preview=${check.previewUrl}`,
+        )
+        .join(' | '),
+    );
+
+    // 9. TEST 11: Elasticsearch Indexing & Tenant-Isolated Search
     await syncEmailsToElasticsearch({
       tenantId: tenant.id,
       emailIds: firstSchedule.data.emailIds,
@@ -230,7 +353,7 @@ async function main(): Promise<void> {
       sortOrder: 'desc',
     });
     record(
-      '8. Elasticsearch indexing & strict tenant search isolation (TEST 11)',
+      '9. Elasticsearch indexing & strict tenant search isolation (TEST 11)',
       searchRes.engine === 'elasticsearch' &&
         searchRes.items.length === 2 &&
         crossTenantRes.items.length === 0,
@@ -244,6 +367,10 @@ async function main(): Promise<void> {
         .catch(() => undefined);
     }
   } finally {
+    for (const bullJobId of auditBullJobIds) {
+      const queuedJob = await emailDispatchQueue.getJob(bullJobId).catch(() => null);
+      await queuedJob?.remove().catch(() => undefined);
+    }
     if (auditTenantId) {
       await prisma.tenant.delete({ where: { id: auditTenantId } }).catch(() => undefined);
     }

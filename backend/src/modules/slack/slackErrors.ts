@@ -115,18 +115,15 @@ export function classifySlackWebhookHttpFailure(params: {
   };
 }
 
-export function classifySlackNetworkError(error: unknown): ClassifiedSlackError {
-  const message =
-    error instanceof Error && error.message.trim().length > 0
-      ? error.message.slice(0, 200)
-      : 'Slack webhook network request failed';
-
+export function classifySlackNetworkError(_error: unknown): ClassifiedSlackError {
+  // Fetch errors may contain the full incoming-webhook URL. Never persist or log
+  // the raw error message because that URL is a bearer secret.
   return {
     isRevokedOrExpired: false,
     isPermanentConfigError: false,
     isTransient: true,
     httpStatus: null,
     retryAfterMs: null,
-    safeMessage: `Transient Slack network error: ${message}`,
+    safeMessage: 'Slack webhook network/timeout failure; delivery outcome is unknown.',
   };
 }

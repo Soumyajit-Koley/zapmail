@@ -43,6 +43,7 @@
     "ioredis": "^5.4.2",
     "multer": "^1.4.5-lts.1",
     "nodemailer": "^6.10.0",
+    "package.json": "^2.0.1",
     "pg": "^8.13.1",
     "pino": "^9.6.0",
     "pino-http": "^10.4.0",

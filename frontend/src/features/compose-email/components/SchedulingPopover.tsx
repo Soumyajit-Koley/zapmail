@@ -166,7 +166,7 @@ export function SchedulingPopover({
             onClick={handleDone}
             className="px-5 text-[13px] font-medium"
           >
-            Done
+            Select
           </Button>
         </div>
       </div>

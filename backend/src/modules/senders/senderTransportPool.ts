@@ -1,5 +1,6 @@
 import nodemailer, { type Transporter } from 'nodemailer';
 import type SMTPPool from 'nodemailer/lib/smtp-pool';
+import { env } from '../../config/env';
 import { logger } from '../../config/logger';
 import { sha256Hex } from '../../utils/crypto';
 import type { DecryptedSmtpConfig } from './sender.types';
@@ -46,11 +47,11 @@ function buildPooledTransporter(
       user: params.smtpUsername,
       pass: params.smtpPassword,
     },
-    maxConnections: 3,
-    maxMessages: 100,
-    connectionTimeout: 15_000,
-    greetingTimeout: 10_000,
-    socketTimeout: 20_000,
+    maxConnections: env.SMTP_POOL_MAX_CONNECTIONS,
+    maxMessages: env.SMTP_POOL_MAX_MESSAGES,
+    connectionTimeout: env.SMTP_CONNECTION_TIMEOUT_MS,
+    greetingTimeout: env.SMTP_GREETING_TIMEOUT_MS,
+    socketTimeout: env.SMTP_SOCKET_TIMEOUT_MS,
   });
 }
 
@@ -63,9 +64,9 @@ export async function verifySmtpConnection(params: SmtpConnectionParams): Promis
       user: params.smtpUsername,
       pass: params.smtpPassword,
     },
-    connectionTimeout: 10_000,
-    greetingTimeout: 10_000,
-    socketTimeout: 15_000,
+    connectionTimeout: env.SMTP_CONNECTION_TIMEOUT_MS,
+    greetingTimeout: env.SMTP_GREETING_TIMEOUT_MS,
+    socketTimeout: env.SMTP_SOCKET_TIMEOUT_MS,
   });
 
   try {

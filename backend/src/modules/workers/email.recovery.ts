@@ -1,7 +1,7 @@
 import { EmailAttemptStatus, EmailStatus } from '@prisma/client';
 import { env } from '../../config/env';
 import { logger } from '../../config/logger';
-import { prisma, withTransaction, withTransactionAdvisoryLock } from '../../database';
+import { withTransactionAdvisoryLock } from '../../database';
 import { emitEmailSearchIndexOutboxInTx } from '../outbox';
 import {
   buildEmailBullJobId,
@@ -13,8 +13,8 @@ import { syncCampaignStatusInTx } from './email.processor';
 const RECOVERY_ADVISORY_LOCK_NS = 7421;
 const STALE_SENDING_LOCK_KEY = 1001;
 const MISSING_JOBS_LOCK_KEY = 1002;
-const SCHEDULED_GRACE_PERIOD_MS = 30_000;
 const RECOVERY_BATCH_SIZE = 500;
+const QUEUE_LOOKUP_CONCURRENCY = 25;
 
 export interface StaleSendingReconciliationResult {
   lockAcquired: boolean;
@@ -29,139 +29,299 @@ export interface MissingDelayedJobsRecoveryResult {
 
 /**
  * Runs once on worker boot / Redis reconnect (zero cron).
- * Reconciles emails left orphaned in SENDING state by a hard-crashed worker process
- * into DELIVERY_UNKNOWN so delivery ambiguity is preserved and never blindly resent.
+ * Reconciles emails left orphaned in SENDING state by a hard-crashed worker process.
+ * Attempts without smtp_started_at are safe to retry; attempts with the marker are
+ * moved to DELIVERY_UNKNOWN because SMTP may already have accepted the message.
  */
 export async function reconcileStaleSendingEmails(
   reason: string,
 ): Promise<StaleSendingReconciliationResult> {
   const staleBefore = new Date(Date.now() - env.STALE_SENDING_THRESHOLD_MS);
+  let cursorId: string | undefined;
+  let lockAcquired = false;
+  let reconciledCount = 0;
+  let retryableBeforeSmtpCount = 0;
+  let deliveryUnknownCount = 0;
 
-  const lockResult = await withTransactionAdvisoryLock(
-    RECOVERY_ADVISORY_LOCK_NS,
-    STALE_SENDING_LOCK_KEY,
-    async (tx) => {
-      const orphaned = await tx.emailMessage.findMany({
-        where: {
-          status: EmailStatus.SENDING,
-          OR: [{ lockedAt: { lt: staleBefore } }, { lockedAt: null }],
-        },
-        select: {
-          id: true,
-          tenantId: true,
-          campaignId: true,
-          lockedByWorkerId: true,
-          lockedAt: true,
-        },
-        take: RECOVERY_BATCH_SIZE,
-      });
-
-      if (orphaned.length === 0) {
-        return 0;
-      }
-
-      const now = new Date();
-      const touchedCampaigns = new Map<string, { tenantId: string; campaignId: string }>();
-
-      for (const email of orphaned) {
-        const traceMessage =
-          `Orphaned SENDING email reconciled on ${reason}; delivery status cannot be verified ` +
-          `(previousWorker=${email.lockedByWorkerId ?? 'unknown'}, lockedAt=${email.lockedAt?.toISOString() ?? 'unknown'})`;
-
-        await tx.emailAttempt.updateMany({
+  // Commit each bounded page independently so a large recovery does not keep one
+  // PostgreSQL transaction open for an unbounded number of rows. The transaction-
+  // scoped advisory lock serializes each page; compare-and-set updates make pages
+  // safe if another recovery invocation runs between batches.
+  while (true) {
+    const lockResult = await withTransactionAdvisoryLock(
+      RECOVERY_ADVISORY_LOCK_NS,
+      STALE_SENDING_LOCK_KEY,
+      async (tx) => {
+        const orphaned = await tx.emailMessage.findMany({
           where: {
-            tenantId: email.tenantId,
-            emailId: email.id,
-            status: EmailAttemptStatus.STARTED,
-          },
-          data: {
-            status: EmailAttemptStatus.UNKNOWN,
-            completedAt: now,
-            errorMessage: traceMessage,
-          },
-        });
-
-        await tx.emailMessage.updateMany({
-          where: {
-            id: email.id,
-            tenantId: email.tenantId,
             status: EmailStatus.SENDING,
+            OR: [{ lockedAt: { lt: staleBefore } }, { lockedAt: null }],
+            ...(cursorId ? { id: { gt: cursorId } } : {}),
           },
-          data: {
-            status: EmailStatus.DELIVERY_UNKNOWN,
-            errorMessage: traceMessage,
-            lockedAt: null,
-            lockedByWorkerId: null,
-            esVersion: { increment: 1 },
+          select: {
+            id: true,
+            tenantId: true,
+            campaignId: true,
+            lockedByWorkerId: true,
+            lockedAt: true,
+            attemptCount: true,
+            maxAttempts: true,
           },
+          orderBy: { id: 'asc' },
+          take: RECOVERY_BATCH_SIZE,
         });
 
-        await emitEmailSearchIndexOutboxInTx(tx, {
-          tenantId: email.tenantId,
-          aggregateId: email.id,
-          emailIds: [email.id],
-        });
+        if (orphaned.length === 0) {
+          return {
+            lastId: cursorId,
+            pageCount: 0,
+            reconciledCount: 0,
+            retryableBeforeSmtpCount: 0,
+            deliveryUnknownCount: 0,
+          };
+        }
 
-        touchedCampaigns.set(`${email.tenantId}:${email.campaignId}`, {
-          tenantId: email.tenantId,
-          campaignId: email.campaignId,
-        });
-      }
+        const now = new Date();
+        const touchedCampaigns = new Map<string, { tenantId: string; campaignId: string }>();
+        let pageReconciledCount = 0;
+        let retryableBeforeSmtpCount = 0;
+        let deliveryUnknownCount = 0;
 
-      for (const { tenantId, campaignId } of touchedCampaigns.values()) {
-        await syncCampaignStatusInTx(tx, tenantId, campaignId);
+        for (const email of orphaned) {
+          // Take the same email-row lease lock used by markSmtpDispatchStarted.
+          // If the live worker has refreshed its lease, this compare-and-set fails.
+          // If recovery wins, the worker's marker transaction will fail before SMTP.
+          const leaseLock = await tx.emailMessage.updateMany({
+            where: {
+              id: email.id,
+              tenantId: email.tenantId,
+              status: EmailStatus.SENDING,
+              lockedAt: email.lockedAt,
+              lockedByWorkerId: email.lockedByWorkerId,
+            },
+            data: { lockedAt: email.lockedAt },
+          });
+          if (leaseLock.count !== 1) continue;
+
+          const startedAttempt = await tx.emailAttempt.findFirst({
+            where: {
+              tenantId: email.tenantId,
+              emailId: email.id,
+              status: EmailAttemptStatus.STARTED,
+            },
+            orderBy: { attemptNumber: 'desc' },
+            select: { id: true, smtpStartedAt: true },
+          });
+          const smtpMayHaveStarted = Boolean(startedAttempt?.smtpStartedAt);
+          const attemptsExhausted = email.attemptCount >= email.maxAttempts;
+          const safeRetryExhausted = !smtpMayHaveStarted && attemptsExhausted;
+          const nextStatus = smtpMayHaveStarted
+            ? EmailStatus.DELIVERY_UNKNOWN
+            : safeRetryExhausted
+              ? EmailStatus.FAILED
+              : EmailStatus.QUEUED;
+          const traceMessage = smtpMayHaveStarted
+            ? `Orphaned SENDING email reconciled on ${reason}; SMTP dispatch had started and delivery cannot be verified`
+            : safeRetryExhausted
+              ? `Orphaned SENDING email reconciled on ${reason}; SMTP dispatch had not started but the configured attempt limit is exhausted`
+              : `Orphaned SENDING email reconciled on ${reason}; SMTP dispatch had not started and the email is safe to retry`;
+          const detailedMessage =
+            `${traceMessage} (previousWorker=${email.lockedByWorkerId ?? 'unknown'}, lockedAt=${email.lockedAt?.toISOString() ?? 'unknown'})`;
+
+          // The email-row lock serializes this transition with the SMTP marker write.
+          const emailUpdate = await tx.emailMessage.updateMany({
+            where: {
+              id: email.id,
+              tenantId: email.tenantId,
+              status: EmailStatus.SENDING,
+              lockedAt: email.lockedAt,
+              lockedByWorkerId: email.lockedByWorkerId,
+            },
+            data: {
+              status: nextStatus,
+              errorMessage: detailedMessage,
+              lockedAt: null,
+              lockedByWorkerId: null,
+              esVersion: { increment: 1 },
+            },
+          });
+
+          if (emailUpdate.count === 0) continue;
+
+          if (startedAttempt) {
+            await tx.emailAttempt.updateMany({
+              where: {
+                id: startedAttempt.id,
+                tenantId: email.tenantId,
+                emailId: email.id,
+                status: EmailAttemptStatus.STARTED,
+                smtpStartedAt: smtpMayHaveStarted ? { not: null } : null,
+              },
+              data: {
+                status: smtpMayHaveStarted
+                  ? EmailAttemptStatus.UNKNOWN
+                  : EmailAttemptStatus.FAILED,
+                completedAt: now,
+                errorMessage: detailedMessage,
+              },
+            });
+          }
+
+          await emitEmailSearchIndexOutboxInTx(tx, {
+            tenantId: email.tenantId,
+            aggregateId: email.id,
+            emailIds: [email.id],
+          });
+
+          if (smtpMayHaveStarted) {
+            deliveryUnknownCount += 1;
+          } else if (safeRetryExhausted) {
+            // Counted as reconciled, but do not requeue an email after its attempt limit.
+          } else {
+            retryableBeforeSmtpCount += 1;
+          }
+          touchedCampaigns.set(`${email.tenantId}:${email.campaignId}`, {
+            tenantId: email.tenantId,
+            campaignId: email.campaignId,
+          });
+          pageReconciledCount += 1;
+        }
+
+        for (const { tenantId, campaignId } of touchedCampaigns.values()) {
+          await syncCampaignStatusInTx(tx, tenantId, campaignId);
+        }
+
+        return {
+          lastId: orphaned[orphaned.length - 1].id,
+          pageCount: orphaned.length,
+          reconciledCount: pageReconciledCount,
+          retryableBeforeSmtpCount,
+          deliveryUnknownCount,
+        };
+      },
+    );
+
+    if (!lockResult.acquired) {
+      if (!lockAcquired) {
+        logger.debug({ reason }, 'Skipped stale SENDING reconciliation; another worker holds the lock');
+        return { lockAcquired: false, reconciledCount: 0 };
       }
 
       logger.warn(
-        {
-          reason,
-          reconciledCount: orphaned.length,
-          staleBefore: staleBefore.toISOString(),
-        },
-        'Reconciled orphaned SENDING emails into DELIVERY_UNKNOWN',
+        { reason, reconciledCount, cursorId },
+        'Paused stale SENDING reconciliation because another worker acquired the recovery lock',
       );
+      break;
+    }
 
-      return orphaned.length;
-    },
-  );
+    lockAcquired = true;
+    reconciledCount += lockResult.result.reconciledCount;
+    retryableBeforeSmtpCount += lockResult.result.retryableBeforeSmtpCount;
+    deliveryUnknownCount += lockResult.result.deliveryUnknownCount;
 
-  if (!lockResult.acquired) {
-    logger.debug({ reason }, 'Skipped stale SENDING reconciliation; another worker holds the lock');
-    return { lockAcquired: false, reconciledCount: 0 };
+    if (lockResult.result.pageCount === 0 || lockResult.result.pageCount < RECOVERY_BATCH_SIZE) {
+      break;
+    }
+
+    cursorId = lockResult.result.lastId;
   }
 
-  return { lockAcquired: true, reconciledCount: lockResult.result };
+  if (reconciledCount > 0) {
+    logger.warn(
+      {
+        reason,
+        reconciledCount,
+        retryableBeforeSmtpCount,
+        deliveryUnknownCount,
+        staleBefore: staleBefore.toISOString(),
+      },
+      'Reconciled orphaned SENDING emails using smtp_started_at delivery boundary',
+    );
+  }
+
+  return { lockAcquired, reconciledCount };
 }
 
 /**
- * Runs once on worker boot / Redis reconnect (zero cron).
- * Verifies that every QUEUED (or stale SCHEDULED) EmailMessage in PostgreSQL has its
- * corresponding BullMQ delayed job present in Redis, and re-enqueues any missing jobs
- * using their deterministic bullJobId without duplicating existing jobs.
+ * Bounded concurrent mapper. Queue recovery can involve thousands of rows, so
+ * Redis lookups are parallelized without flooding Redis with an unbounded burst.
+ */
+async function mapWithConcurrency<T, R>(
+  items: T[],
+  concurrency: number,
+  mapper: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  const workerCount = Math.min(Math.max(1, concurrency), items.length);
+
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (true) {
+      const index = nextIndex;
+      nextIndex += 1;
+      if (index >= items.length) return;
+      results[index] = await mapper(items[index], index);
+    }
+  });
+
+  // Wait for every in-flight Redis operation to settle before the advisory-lock
+  // transaction exits. Promise.all rejects early and could release the lock while
+  // sibling workers are still removing/reconstructing queue jobs.
+  const settled = await Promise.allSettled(workers);
+  const rejected = settled.find(
+    (result): result is PromiseRejectedResult => result.status === 'rejected',
+  );
+  if (rejected) throw rejected.reason;
+
+  return results;
+}
+
+interface RecoverableEmailCandidate {
+  id: string;
+  tenantId: string;
+  campaignId: string;
+  senderId: string;
+  status: EmailStatus;
+  scheduledAt: Date;
+  rateLimitDeferredUntil: Date | null;
+  bullJobId: string | null;
+}
+
+interface QueueRecoveryInspection {
+  candidate: RecoverableEmailCandidate;
+  bullJobId: string;
+  state: string;
+  mustEnqueue: boolean;
+}
+
+/**
+ * Reconstructs all eligible SCHEDULED/QUEUED jobs from PostgreSQL on worker
+ * startup and Redis reconnect. No creation-time grace period is used: if the
+ * outbox was already PUBLISHED before Redis lost its data, the relational row
+ * is still sufficient to reconstruct the job immediately.
+ *
+ * Recovery runs in bounded pages. Each page has its own short advisory-lock
+ * transaction; deterministic job IDs make overlapping recovery processes safe.
+ * Queue payloads contain identifiers and the persisted scheduled timestamp only.
  */
 export async function reconcileMissingDelayedJobs(
   reason: string,
 ): Promise<MissingDelayedJobsRecoveryResult> {
-  const scheduledCutoff = new Date(Date.now() - SCHEDULED_GRACE_PERIOD_MS);
+  let cursorId: string | undefined;
+  let lockAcquired = false;
+  let scannedCount = 0;
+  let requeuedCount = 0;
+  let transitionedCount = 0;
 
-  const lockResult = await withTransactionAdvisoryLock(
-    RECOVERY_ADVISORY_LOCK_NS,
-    MISSING_JOBS_LOCK_KEY,
-    async () => {
-      let cursorId: string | undefined;
-      let scannedCount = 0;
-      let requeuedCount = 0;
-
-      while (true) {
-        const candidates = await prisma.emailMessage.findMany({
+  while (true) {
+    const pageLockResult = await withTransactionAdvisoryLock(
+      RECOVERY_ADVISORY_LOCK_NS,
+      MISSING_JOBS_LOCK_KEY,
+      async (tx) => {
+        const candidates = await tx.emailMessage.findMany({
           where: {
-            OR: [
-              { status: EmailStatus.QUEUED },
-              {
-                status: EmailStatus.SCHEDULED,
-                createdAt: { lt: scheduledCutoff },
-              },
-            ],
+            status: { in: [EmailStatus.SCHEDULED, EmailStatus.QUEUED] },
+            ...(cursorId ? { id: { gt: cursorId } } : {}),
           },
           select: {
             id: true,
@@ -170,122 +330,181 @@ export async function reconcileMissingDelayedJobs(
             senderId: true,
             status: true,
             scheduledAt: true,
+            rateLimitDeferredUntil: true,
             bullJobId: true,
           },
           orderBy: { id: 'asc' },
           take: RECOVERY_BATCH_SIZE,
-          ...(cursorId ? { cursor: { id: cursorId }, skip: 1 } : {}),
-        });
+        }) as RecoverableEmailCandidate[];
 
-        if (candidates.length === 0) break;
-
-        scannedCount += candidates.length;
-        cursorId = candidates[candidates.length - 1].id;
-
-        const missingEntries: Array<{
-          emailId: string;
-          tenantId: string;
-          campaignId: string;
-          senderId: string;
-          status: EmailStatus;
-          bullJobId: string;
-          scheduledAt: Date;
-        }> = [];
-
-        for (const email of candidates) {
-          const bullJobId = email.bullJobId ?? buildEmailBullJobId(email.id);
-          const existingJob = await emailDispatchQueue.getJob(bullJobId);
-          if (!existingJob) {
-            missingEntries.push({
-              emailId: email.id,
-              tenantId: email.tenantId,
-              campaignId: email.campaignId,
-              senderId: email.senderId,
-              status: email.status,
-              bullJobId,
-              scheduledAt: email.scheduledAt,
-            });
-          }
+        if (candidates.length === 0) {
+          return {
+            lastId: cursorId,
+            pageCount: 0,
+            pageRequeuedCount: 0,
+            pageTransitionedCount: 0,
+          };
         }
 
-        if (missingEntries.length > 0) {
+        const inspections = await mapWithConcurrency(
+          candidates,
+          QUEUE_LOOKUP_CONCURRENCY,
+          async (candidate): Promise<QueueRecoveryInspection> => {
+            const bullJobId = candidate.bullJobId ?? buildEmailBullJobId(candidate.id);
+            const existingJob = await emailDispatchQueue.getJob(bullJobId);
+
+            if (!existingJob) {
+              return {
+                candidate,
+                bullJobId,
+                state: 'missing',
+                mustEnqueue: true,
+              };
+            }
+
+            const state = await existingJob.getState();
+            if (state === 'failed' || state === 'unknown') {
+              // Failed jobs retain their deterministic ID. Unknown means the job
+              // hash exists without a recoverable queue state (e.g. partial Redis loss).
+              await existingJob.remove();
+              return {
+                candidate,
+                bullJobId,
+                state,
+                mustEnqueue: true,
+              };
+            }
+
+            return {
+              candidate,
+              bullJobId,
+              state,
+              mustEnqueue: false,
+            };
+          },
+        );
+
+        const entriesToEnqueue = inspections.filter((item) => item.mustEnqueue);
+        if (entriesToEnqueue.length > 0) {
           await enqueueEmailJobsBulk(
-            missingEntries.map((entry) => ({
-              bullJobId: entry.bullJobId,
-              scheduledAtMs: entry.scheduledAt.getTime(),
+            entriesToEnqueue.map(({ candidate, bullJobId }) => ({
+              bullJobId,
+              scheduledAtMs: Math.max(
+                candidate.scheduledAt.getTime(),
+                candidate.rateLimitDeferredUntil?.getTime() ?? 0,
+              ),
               payload: {
-                emailId: entry.emailId,
-                campaignId: entry.campaignId,
-                tenantId: entry.tenantId,
-                senderId: entry.senderId,
-                scheduledAt: entry.scheduledAt.toISOString(),
+                emailId: candidate.id,
+                campaignId: candidate.campaignId,
+                tenantId: candidate.tenantId,
+                senderId: candidate.senderId,
+                scheduledAt: candidate.scheduledAt.toISOString(),
               },
             })),
           );
-
-          const scheduledIdsByTenant = new Map<string, string[]>();
-          for (const entry of missingEntries) {
-            if (entry.status === EmailStatus.SCHEDULED) {
-              const list = scheduledIdsByTenant.get(entry.tenantId) ?? [];
-              list.push(entry.emailId);
-              scheduledIdsByTenant.set(entry.tenantId, list);
-            }
-          }
-
-          for (const [tenantId, ids] of scheduledIdsByTenant.entries()) {
-            await withTransaction(async (tx) => {
-              await tx.emailMessage.updateMany({
-                where: {
-                  tenantId,
-                  id: { in: ids },
-                  status: EmailStatus.SCHEDULED,
-                },
-                data: {
-                  status: EmailStatus.QUEUED,
-                  esVersion: { increment: 1 },
-                },
-              });
-              await emitEmailSearchIndexOutboxInTx(tx, {
-                tenantId,
-                aggregateId: ids[0],
-                emailIds: ids,
-              });
-            });
-          }
-
-          requeuedCount += missingEntries.length;
         }
 
-        if (candidates.length < RECOVERY_BATCH_SIZE) break;
-      }
-
-      if (requeuedCount > 0) {
-        logger.warn(
-          { reason, scannedCount, requeuedCount },
-          'Recovered missing BullMQ delayed email jobs from PostgreSQL source of truth',
+        // A previous recovery may have successfully enqueued a job but crashed
+        // before changing SCHEDULED -> QUEUED. Reconcile that database state even
+        // when the deterministic BullMQ job already exists.
+        const queueReady = inspections.filter(
+          (item) => item.state !== 'completed' && item.state !== 'waiting-children',
         );
-      } else {
-        logger.debug(
-          { reason, scannedCount },
-          'Verified all pending PostgreSQL email jobs exist in BullMQ',
-        );
-      }
+        const scheduledByTenant = new Map<string, string[]>();
+        for (const item of queueReady) {
+          if (item.candidate.status !== EmailStatus.SCHEDULED) continue;
+          const ids = scheduledByTenant.get(item.candidate.tenantId) ?? [];
+          ids.push(item.candidate.id);
+          scheduledByTenant.set(item.candidate.tenantId, ids);
+        }
 
-      return { scannedCount, requeuedCount };
-    },
-  );
+        let pageTransitionedCount = 0;
+        for (const [tenantId, ids] of scheduledByTenant.entries()) {
+          const updated = await tx.emailMessage.updateMany({
+            where: {
+              tenantId,
+              id: { in: ids },
+              status: EmailStatus.SCHEDULED,
+            },
+            data: {
+              status: EmailStatus.QUEUED,
+              esVersion: { increment: 1 },
+            },
+          });
 
-  if (!lockResult.acquired) {
-    logger.debug(
-      { reason },
-      'Skipped missing delayed-job reconciliation; another worker holds the lock',
+          pageTransitionedCount += updated.count;
+          if (updated.count > 0) {
+            await emitEmailSearchIndexOutboxInTx(tx, {
+              tenantId,
+              aggregateId: ids[0],
+              emailIds: ids,
+            });
+          }
+        }
+
+        const completedStillEligible = inspections.filter((item) => item.state === 'completed');
+        if (completedStillEligible.length > 0) {
+          logger.error(
+            {
+              reason,
+              emailIds: completedStillEligible.map((item) => item.candidate.id),
+              count: completedStillEligible.length,
+            },
+            'BullMQ job is completed while its database email remains eligible; not recreating completed jobs',
+          );
+        }
+
+        return {
+          lastId: candidates[candidates.length - 1].id,
+          pageCount: candidates.length,
+          pageRequeuedCount: entriesToEnqueue.length,
+          pageTransitionedCount,
+        };
+      },
     );
-    return { lockAcquired: false, scannedCount: 0, requeuedCount: 0 };
+
+    if (!pageLockResult.acquired) {
+      if (!lockAcquired) {
+        logger.debug(
+          { reason },
+          'Skipped missing delayed-job reconciliation; another worker holds the lock',
+        );
+        return { lockAcquired: false, scannedCount: 0, requeuedCount: 0 };
+      }
+
+      logger.warn(
+        { reason, scannedCount, requeuedCount, cursorId },
+        'Paused missing delayed-job reconciliation because another worker acquired the recovery lock',
+      );
+      break;
+    }
+
+    lockAcquired = true;
+    scannedCount += pageLockResult.result.pageCount;
+    requeuedCount += pageLockResult.result.pageRequeuedCount;
+    transitionedCount += pageLockResult.result.pageTransitionedCount;
+
+    if (
+      pageLockResult.result.pageCount === 0 ||
+      pageLockResult.result.pageCount < RECOVERY_BATCH_SIZE
+    ) {
+      break;
+    }
+
+    cursorId = pageLockResult.result.lastId;
   }
 
-  return {
-    lockAcquired: true,
-    scannedCount: lockResult.result.scannedCount,
-    requeuedCount: lockResult.result.requeuedCount,
-  };
+  if (requeuedCount > 0 || transitionedCount > 0) {
+    logger.warn(
+      { reason, scannedCount, requeuedCount, transitionedCount },
+      'Reconciled eligible email records and restored missing BullMQ dispatch jobs from PostgreSQL',
+    );
+  } else {
+    logger.debug(
+      { reason, scannedCount },
+      'Verified all eligible PostgreSQL email records have recoverable BullMQ jobs',
+    );
+  }
+
+  return { lockAcquired, scannedCount, requeuedCount };
 }

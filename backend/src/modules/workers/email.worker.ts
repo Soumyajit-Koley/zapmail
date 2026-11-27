@@ -1,4 +1,6 @@
 import { Worker } from 'bullmq';
+import { randomUUID } from 'node:crypto';
+import { hostname } from 'node:os';
 import { env } from '../../config/env';
 import { logger } from '../../config/logger';
 import {
@@ -17,10 +19,25 @@ export type EmailDispatchWorker = Worker<
   string
 >;
 
+/**
+ * WORKER_ID is a deployment label. Host, PID, and a per-process boot UUID make
+ * the lock owner unique across replicas and rapid process restarts (including PID reuse).
+ */
+export function buildEmailWorkerInstanceId(
+  configuredWorkerId = env.WORKER_ID,
+  host = hostname(),
+  processId = process.pid,
+  bootId = randomUUID(),
+): string {
+  return `${configuredWorkerId}:${host}:${processId}:${bootId}`;
+}
+
+export const EMAIL_WORKER_INSTANCE_ID = buildEmailWorkerInstanceId();
+
 export function createEmailDispatchWorker(): EmailDispatchWorker {
   const worker = new Worker<EmailDispatchJobPayload, EmailWorkerJobResult, string>(
     QUEUE_NAMES.EMAIL_DISPATCH,
-    async (job, token) => processEmailDispatchJob(job, token, env.WORKER_ID),
+    async (job, token) => processEmailDispatchJob(job, token, EMAIL_WORKER_INSTANCE_ID),
     {
       connection: bullmqConnectionOptions,
       prefix: env.BULLMQ_PREFIX,
@@ -36,7 +53,7 @@ export function createEmailDispatchWorker(): EmailDispatchWorker {
     logger.info(
       {
         queue: QUEUE_NAMES.EMAIL_DISPATCH,
-        workerId: env.WORKER_ID,
+        workerId: EMAIL_WORKER_INSTANCE_ID,
         concurrency: env.WORKER_CONCURRENCY,
         lockDurationMs: env.WORKER_LOCK_DURATION_MS,
         stalledIntervalMs: env.WORKER_STALLED_INTERVAL_MS,
@@ -53,7 +70,7 @@ export function createEmailDispatchWorker(): EmailDispatchWorker {
         emailId: job.data.emailId,
         campaignId: job.data.campaignId,
         attemptsMade: job.attemptsMade,
-        workerId: env.WORKER_ID,
+        workerId: EMAIL_WORKER_INSTANCE_ID,
       },
       'Email job active',
     );
@@ -66,7 +83,7 @@ export function createEmailDispatchWorker(): EmailDispatchWorker {
         emailId: job.data.emailId,
         outcome: result.outcome,
         smtpMessageId: result.smtpMessageId,
-        workerId: env.WORKER_ID,
+        workerId: EMAIL_WORKER_INSTANCE_ID,
       },
       'Email job completed',
     );
@@ -80,7 +97,7 @@ export function createEmailDispatchWorker(): EmailDispatchWorker {
         emailId: job?.data?.emailId,
         attemptsMade: job?.attemptsMade,
         maxAttempts: job?.opts?.attempts,
-        workerId: env.WORKER_ID,
+        workerId: EMAIL_WORKER_INSTANCE_ID,
       },
       'Email job failed',
     );
@@ -88,35 +105,35 @@ export function createEmailDispatchWorker(): EmailDispatchWorker {
 
   worker.on('stalled', (jobId, prev) => {
     logger.warn(
-      { jobId, previousState: prev, workerId: env.WORKER_ID },
+      { jobId, previousState: prev, workerId: EMAIL_WORKER_INSTANCE_ID },
       'BullMQ detected stalled email job; triggering stalled-job recovery',
     );
   });
 
   worker.on('error', (error) => {
     logger.error(
-      { err: error, queue: QUEUE_NAMES.EMAIL_DISPATCH, workerId: env.WORKER_ID },
+      { err: error, queue: QUEUE_NAMES.EMAIL_DISPATCH, workerId: EMAIL_WORKER_INSTANCE_ID },
       'BullMQ email worker error',
     );
   });
 
   worker.on('ioredis:close', () => {
     logger.warn(
-      { queue: QUEUE_NAMES.EMAIL_DISPATCH, workerId: env.WORKER_ID },
+      { queue: QUEUE_NAMES.EMAIL_DISPATCH, workerId: EMAIL_WORKER_INSTANCE_ID },
       'BullMQ email worker Redis connection closed; waiting for automatic reconnect',
     );
   });
 
   worker.on('closing', (msg) => {
     logger.info(
-      { msg, queue: QUEUE_NAMES.EMAIL_DISPATCH, workerId: env.WORKER_ID },
+      { msg, queue: QUEUE_NAMES.EMAIL_DISPATCH, workerId: EMAIL_WORKER_INSTANCE_ID },
       'BullMQ email worker draining in-flight jobs before shutdown',
     );
   });
 
   worker.on('closed', () => {
     logger.info(
-      { queue: QUEUE_NAMES.EMAIL_DISPATCH, workerId: env.WORKER_ID },
+      { queue: QUEUE_NAMES.EMAIL_DISPATCH, workerId: EMAIL_WORKER_INSTANCE_ID },
       'BullMQ email worker closed cleanly',
     );
   });

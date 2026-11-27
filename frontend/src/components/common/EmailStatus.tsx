@@ -7,6 +7,7 @@ import type { ScheduledEmailStatus } from '@/types/email';
 export interface EmailStatusProps {
   status: ScheduledEmailStatus;
   scheduledAt?: string;
+  sentAt?: string | null;
   className?: string;
 }
 
@@ -16,6 +17,7 @@ const STATUS_LABELS: Record<ScheduledEmailStatus, string> = {
   sending: 'Sending',
   sent: 'Sent',
   failed: 'Failed',
+  delivery_unknown: 'Delivery unknown',
   cancelled: 'Cancelled',
 };
 
@@ -30,6 +32,8 @@ const STATUS_STYLES: Record<ScheduledEmailStatus, string> = {
     'border-transparent bg-[var(--zm-bg-status-sent)] text-[var(--zm-text-secondary)]',
   failed:
     'border-red-200 bg-red-50 text-[var(--zm-color-danger)]',
+  delivery_unknown:
+    'border-red-200 bg-red-50 text-[var(--zm-color-danger)]',
   cancelled:
     'border-[var(--zm-border-input)] bg-[var(--zm-bg-surface-subtle)] text-[var(--zm-text-muted)]',
 };
@@ -37,18 +41,21 @@ const STATUS_STYLES: Record<ScheduledEmailStatus, string> = {
 export const EmailStatus = memo(function EmailStatus({
   status,
   scheduledAt,
+  sentAt,
   className,
 }: EmailStatusProps) {
-  const showScheduledTime =
-    (status === 'scheduled' || status === 'queued') && Boolean(scheduledAt);
+  const timestamp = status === 'sent' ? sentAt ?? scheduledAt : scheduledAt;
+  const showTimestamp =
+    Boolean(timestamp) &&
+    (status === 'scheduled' || status === 'queued' || status === 'sent');
 
   const visibleLabel =
-    showScheduledTime && scheduledAt
-      ? formatScheduledTimestamp(scheduledAt)
+    showTimestamp && timestamp
+      ? formatScheduledTimestamp(timestamp)
       : STATUS_LABELS[status];
 
-  const accessibleTitle = scheduledAt
-    ? `${STATUS_LABELS[status]} — ${formatFullDateTime(scheduledAt)}`
+  const accessibleTitle = timestamp
+    ? `${STATUS_LABELS[status]} — ${formatFullDateTime(timestamp)}`
     : STATUS_LABELS[status];
 
   return (
@@ -70,7 +77,7 @@ export const EmailStatus = memo(function EmailStatus({
           aria-hidden="true"
           className="shrink-0 animate-spin"
         />
-      ) : status === 'failed' ? (
+      ) : status === 'failed' || status === 'delivery_unknown' ? (
         <AlertCircle
           size={12}
           strokeWidth={1.8}

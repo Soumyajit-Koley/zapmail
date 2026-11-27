@@ -4,6 +4,7 @@ import { logger } from '../../config/logger';
 import { QUEUE_NAMES, bullmqConnectionOptions } from './bullmq.connection';
 
 export const EMAIL_DISPATCH_JOB_NAME = 'dispatch-email';
+const EMAIL_QUEUE_BULK_BATCH_SIZE = 500;
 
 /**
  * Minimal Redis job payload.
@@ -28,6 +29,21 @@ export interface EmailDispatchBulkEntry {
  */
 export function buildEmailBullJobId(emailId: string): string {
   return `email-${emailId}`;
+}
+
+/**
+ * BullMQ expects a relative delay. The database timestamp is authoritative:
+ * overdue emails are immediately eligible, while future emails retain their
+ * exact scheduled time across publisher retries and worker restarts.
+ */
+export function calculateEmailJobDelayMs(
+  scheduledAtMs: number,
+  nowMs = Date.now(),
+): number {
+  if (!Number.isFinite(scheduledAtMs)) {
+    throw new Error('Email scheduledAt must be a valid timestamp');
+  }
+  return Math.max(0, scheduledAtMs - nowMs);
 }
 
 const DEFAULT_EMAIL_JOB_OPTIONS: JobsOptions = {
@@ -65,18 +81,25 @@ export async function enqueueEmailJobsBulk(
 ): Promise<void> {
   if (entries.length === 0) return;
 
-  const nowMs = Date.now();
-  const bulkJobs = entries.map((entry) => ({
-    name: EMAIL_DISPATCH_JOB_NAME,
-    data: entry.payload,
-    opts: {
-      ...DEFAULT_EMAIL_JOB_OPTIONS,
-      jobId: entry.bullJobId,
-      delay: Math.max(0, entry.scheduledAtMs - nowMs),
-    },
-  }));
+  // Keep Redis commands bounded for large campaigns (the API allows up to
+  // MAX_RECIPIENTS_PER_CAMPAIGN records). If a later batch fails, the outbox
+  // retries the full operation and deterministic job IDs deduplicate earlier
+  // batches that Redis already accepted.
+  for (let offset = 0; offset < entries.length; offset += EMAIL_QUEUE_BULK_BATCH_SIZE) {
+    const batch = entries.slice(offset, offset + EMAIL_QUEUE_BULK_BATCH_SIZE);
+    const nowMs = Date.now();
+    const bulkJobs = batch.map((entry) => ({
+      name: EMAIL_DISPATCH_JOB_NAME,
+      data: entry.payload,
+      opts: {
+        ...DEFAULT_EMAIL_JOB_OPTIONS,
+        jobId: entry.bullJobId,
+        delay: calculateEmailJobDelayMs(entry.scheduledAtMs, nowMs),
+      },
+    }));
 
-  await emailDispatchQueue.addBulk(bulkJobs);
+    await emailDispatchQueue.addBulk(bulkJobs);
+  }
 }
 
 export async function closeEmailDispatchQueue(): Promise<void> {

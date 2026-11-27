@@ -53,6 +53,7 @@ const slackRateLimitPayloadSchema = z.object({
   limitType: z.enum(['SENDER_HOURLY_LIMIT', 'CAMPAIGN_HOURLY_LIMIT']),
   currentCount: z.number().int().min(0),
   limitValue: z.number().int().min(1),
+  pendingEmailCount: z.number().int().min(0).default(0),
   windowStart: z.string().datetime({ offset: true }),
   windowEnd: z.string().datetime({ offset: true }),
   deferredUntil: z.string().datetime({ offset: true }),
@@ -62,6 +63,61 @@ const emailSearchIndexPayloadSchema = z.object({
   tenantId: z.string().uuid(),
   emailIds: z.array(z.string().uuid()).min(1),
 });
+
+const RETRYABLE_OUTBOX_ERROR_CODES = new Set([
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'ETIMEDOUT',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'EPIPE',
+  'EAI_AGAIN',
+  'ENOTFOUND',
+  'ECONNABORTED',
+  'P1001', // Prisma: database server unreachable
+  'P1002', // Prisma: database server timeout
+  'P1008', // Prisma: operation timeout
+  'P1017', // Prisma: server closed the connection
+  'P2024', // Prisma: connection pool timeout
+  'P2034', // Prisma: transaction conflict/deadlock
+  '40001', // PostgreSQL serialization failure
+  '40P01', // PostgreSQL deadlock detected
+  '57P01', // PostgreSQL administrator shutdown
+  '57P02', // PostgreSQL crash shutdown
+  '57P03', // PostgreSQL cannot connect now
+]);
+
+/**
+ * Infrastructure failures must remain retryable beyond maxAttempts. Otherwise
+ * a temporary Redis outage can permanently strand a committed scheduling event.
+ * Payload/schema errors remain bounded and eventually become FAILED for review.
+ */
+export function isTransientOutboxPublicationError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) {
+    return false;
+  }
+
+  const candidate = error as {
+    code?: unknown;
+    message?: unknown;
+    meta?: { code?: unknown };
+  };
+  const code =
+    typeof candidate.code === 'string'
+      ? candidate.code
+      : typeof candidate.meta?.code === 'string'
+        ? candidate.meta.code
+        : undefined;
+
+  if (code && RETRYABLE_OUTBOX_ERROR_CODES.has(code)) {
+    return true;
+  }
+
+  const message = typeof candidate.message === 'string' ? candidate.message : '';
+  return /ECONNREFUSED|ECONNRESET|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|EPIPE|EAI_AGAIN|ENOTFOUND|ECONNABORTED|connection (?:is )?closed|connection lost|socket (?:is )?closed|redis.*(?:unavailable|timeout|connection)|database server.*(?:unreachable|timeout)|connection pool timeout|deadlock detected|could not serialize|maxRetriesPerRequest|read only replica|LOADING|TRYAGAIN/i.test(
+    message,
+  );
+}
 
 export function computeOutboxRetryDelayMs(nextAttempt: number): number {
   const exponential = env.OUTBOX_BASE_RETRY_DELAY_MS * 2 ** Math.max(0, nextAttempt - 1);
@@ -77,7 +133,10 @@ export async function processClaimedOutboxEvent(row: ClaimedOutboxRow): Promise<
   try {
     if (row.event_type === OUTBOX_EVENT_TYPES.EMAIL_SEARCH_INDEX_SYNC) {
       const parsed = emailSearchIndexPayloadSchema.parse(row.payload);
-      await enqueueSearchIndexSyncJob(row.id, parsed);
+      await enqueueSearchIndexSyncJob(row.id, {
+        ...parsed,
+        outboxEventId: row.id,
+      });
 
       await prisma.outboxEvent.update({
         where: { id: row.id },
@@ -192,9 +251,10 @@ export async function processClaimedOutboxEvent(row: ClaimedOutboxRow): Promise<
     );
   } catch (error) {
     const nextAttempt = row.attempts + 1;
-    const exhausted = nextAttempt >= row.max_attempts;
     const errorMessage =
       error instanceof Error ? error.message.slice(0, 1000) : 'Outbox publish failed';
+    const retryableInfrastructureFailure = isTransientOutboxPublicationError(error);
+    const exhausted = !retryableInfrastructureFailure && nextAttempt >= row.max_attempts;
     const retryDelayMs = computeOutboxRetryDelayMs(nextAttempt);
     const nextAvailableAt = new Date(Date.now() + retryDelayMs);
 
@@ -225,6 +285,29 @@ export async function processClaimedOutboxEvent(row: ClaimedOutboxRow): Promise<
   }
 }
 
+export async function requeuePreviouslyFailedTransientEvents(): Promise<number> {
+  // Older deployments could mark an event FAILED after maxAttempts even when
+  // Redis was temporarily unavailable. Requeue only recognizable infrastructure
+  // failures; malformed payloads and unsupported event types remain terminal.
+  const requeued = await prisma.$executeRaw`
+    UPDATE outbox_events
+    SET status = 'pending'::outbox_event_status,
+        available_at = NOW(),
+        updated_at = NOW()
+    WHERE status = 'failed'::outbox_event_status
+      AND last_error ~* '(ECONNREFUSED|ECONNRESET|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|EPIPE|EAI_AGAIN|ENOTFOUND|ECONNABORTED|57P01|57P02|57P03|redis|connection (is )?closed|connection lost|socket (is )?closed|timeout|database server|connection pool|deadlock|could not serialize|LOADING|TRYAGAIN)'
+  `;
+
+  if (requeued > 0) {
+    logger.warn(
+      { requeuedCount: requeued },
+      'Requeued previously failed outbox events caused by transient infrastructure errors',
+    );
+  }
+
+  return requeued;
+}
+
 export class OutboxPublisher {
   private pgListener: PgClient | null = null;
   private retryTimer: NodeJS.Timeout | null = null;
@@ -237,7 +320,19 @@ export class OutboxPublisher {
     if (this.isRunning) return;
     this.isRunning = true;
 
-    await this.connectPgListener();
+    // LISTEN/NOTIFY is an acceleration mechanism, not the durable source of
+    // pending work. A transient listener connection failure must not prevent
+    // the publisher from starting its database-backed drain/retry loop.
+    try {
+      await this.connectPgListener();
+    } catch (error) {
+      logger.warn(
+        { err: error },
+        'Initial PostgreSQL outbox listener connection failed; publisher will drain and reconnect with one-shot retries',
+      );
+      this.schedulePgReconnect();
+    }
+
     await this.triggerDrain('startup-reconciliation');
   }
 
@@ -310,12 +405,20 @@ export class OutboxPublisher {
       }
     });
 
-    await client.connect();
-    await client.query(`LISTEN ${OUTBOX_NOTIFY_CHANNEL}`);
-    logger.info(
-      { channel: OUTBOX_NOTIFY_CHANNEL },
-      'Outbox publisher listening for PostgreSQL notifications',
-    );
+    try {
+      await client.connect();
+      await client.query(`LISTEN ${OUTBOX_NOTIFY_CHANNEL}`);
+      logger.info(
+        { channel: OUTBOX_NOTIFY_CHANNEL },
+        'Outbox publisher listening for PostgreSQL notifications',
+      );
+    } catch (error) {
+      if (this.pgListener === client) {
+        this.pgListener = null;
+      }
+      await client.end().catch(() => undefined);
+      throw error;
+    }
   }
 
   private schedulePgReconnect(): void {
@@ -393,6 +496,7 @@ export class OutboxPublisher {
   }
 
   private async drainUntilEmpty(reason: string): Promise<void> {
+    await requeuePreviouslyFailedTransientEvents();
     await this.reclaimStaleProcessingEvents();
 
     while (this.isRunning) {
@@ -411,16 +515,38 @@ export class OutboxPublisher {
   private async scheduleNextRetryTimerIfNeeded(): Promise<void> {
     if (!this.isRunning) return;
 
-    const nextPending = await prisma.outboxEvent.findFirst({
-      where: { status: OutboxEventStatus.PENDING },
-      orderBy: { availableAt: 'asc' },
-      select: { availableAt: true },
-    });
+    const [nextPending, oldestProcessing] = await Promise.all([
+      prisma.outboxEvent.findFirst({
+        where: { status: OutboxEventStatus.PENDING },
+        orderBy: { availableAt: 'asc' },
+        select: { availableAt: true },
+      }),
+      prisma.outboxEvent.findFirst({
+        where: { status: OutboxEventStatus.PROCESSING },
+        orderBy: { updatedAt: 'asc' },
+        select: { updatedAt: true },
+      }),
+    ]);
 
-    if (!nextPending) return;
+    const wakeAtCandidates: Array<{ at: number; reason: string }> = [];
+    if (nextPending) {
+      wakeAtCandidates.push({
+        at: nextPending.availableAt.getTime(),
+        reason: 'outbox-backoff-retry',
+      });
+    }
+    if (oldestProcessing) {
+      wakeAtCandidates.push({
+        at: oldestProcessing.updatedAt.getTime() + env.OUTBOX_STALE_LOCK_MS,
+        reason: 'outbox-stale-processing-recovery',
+      });
+    }
 
-    const delayMs = Math.max(100, nextPending.availableAt.getTime() - Date.now());
-    this.scheduleOneShotTimer(delayMs, 'outbox-backoff-retry');
+    if (wakeAtCandidates.length === 0) return;
+
+    const nextWake = wakeAtCandidates.sort((a, b) => a.at - b.at)[0];
+    const delayMs = Math.max(100, nextWake.at - Date.now());
+    this.scheduleOneShotTimer(delayMs, nextWake.reason);
   }
 
   private scheduleOneShotTimer(delayMs: number, reason: string): void {

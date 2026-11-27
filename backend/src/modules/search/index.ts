@@ -13,6 +13,7 @@ export {
 } from './emailIndex.mapping';
 export {
   ensureEmailIndexExists,
+  ElasticsearchBulkIndexError,
   mapDbEmailToSearchDocument,
   reindexEmailsFromPostgres,
   resetIndexVerificationCache,

@@ -6,7 +6,12 @@ import { ApiError } from '../../utils/ApiError';
 import { getDecryptedSenderSmtpConfig, markSenderAuthError } from './sender.service';
 import type { DispatchEmailPayload, DispatchEmailResult } from './sender.types';
 import { senderTransportPool } from './senderTransportPool';
-import { classifySmtpError, SmtpDeliveryError } from './smtpErrors';
+import {
+  classifySmtpError,
+  classifySmtpRecipientResult,
+  extractSmtpResponseCode,
+  SmtpDeliveryError,
+} from './smtpErrors';
 
 export async function dispatchEmailViaSender(
   payload: DispatchEmailPayload,
@@ -31,6 +36,7 @@ export async function dispatchEmailViaSender(
         attemptNumber: payload.attemptNumber,
         status: EmailAttemptStatus.STARTED,
         attemptedAt,
+        smtpStartedAt: attemptedAt,
         workerId: payload.workerId ?? null,
       },
       select: { id: true },
@@ -51,6 +57,16 @@ export async function dispatchEmailViaSender(
       headers: payload.headers,
     });
 
+    const recipientFailure = classifySmtpRecipientResult({
+      recipient: payload.recipientEmail,
+      accepted: info.accepted,
+      rejected: info.rejected,
+      response: info.response,
+    });
+    if (recipientFailure) {
+      throw new SmtpDeliveryError(recipientFailure);
+    }
+
     const smtpMessageId = info.messageId;
     const rawPreviewUrl = nodemailer.getTestMessageUrl({ ...info, pending: [] });
     const etherealPreviewUrl = typeof rawPreviewUrl === 'string' ? rawPreviewUrl : null;
@@ -63,7 +79,7 @@ export async function dispatchEmailViaSender(
           status: EmailAttemptStatus.SUCCEEDED,
           completedAt: sentAt,
           smtpMessageId,
-          smtpResponseCode: '250',
+          smtpResponseCode: extractSmtpResponseCode(info.response)?.toString() ?? null,
         },
       });
 

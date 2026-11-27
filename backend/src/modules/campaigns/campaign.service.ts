@@ -108,10 +108,11 @@ function buildCanonicalRequestHash(
   );
 }
 
-async function resolveExistingIdempotencyRecord(
+export async function resolveExistingIdempotencyRecord(
   tenantId: string,
   idempotencyKey: string,
   requestHash: string,
+  now = new Date(),
 ): Promise<ScheduleCampaignExecutionResult | null> {
   const existing = await prisma.idempotencyRecord.findUnique({
     where: {
@@ -119,8 +120,17 @@ async function resolveExistingIdempotencyRecord(
     },
   });
 
-  if (!existing) {
+  if (!existing || existing.expiresAt.getTime() <= now.getTime()) {
     return null;
+  }
+
+  // Keys are tenant-scoped, but the original method and route are also part of
+  // the stored request identity. Do not replay a result across API operations.
+  if (existing.method !== 'POST' || existing.endpoint !== SCHEDULE_ENDPOINT) {
+    throw ApiError.conflict(
+      'Idempotency-Key was already used for a different API operation',
+      { code: 'IDEMPOTENCY_KEY_REUSE_MISMATCH' },
+    );
   }
 
   if (existing.requestHash !== requestHash) {
@@ -140,6 +150,13 @@ async function resolveExistingIdempotencyRecord(
       replayed: true,
       data: existing.responseBody as unknown as ScheduleCampaignResponseData,
     };
+  }
+
+  if (existing.status === IdempotencyStatus.FAILED) {
+    throw ApiError.conflict(
+      'The original scheduling operation failed; submit a new request with a new Idempotency-Key',
+      { code: 'IDEMPOTENCY_REQUEST_FAILED' },
+    );
   }
 
   throw ApiError.conflict(
@@ -258,7 +275,18 @@ export async function scheduleEmailCampaign(params: {
         );
       }
 
-      // 2. Claim unique idempotency key atomically inside the same transaction
+      // 2. Reclaim an expired key atomically. The delete and replacement create
+      // happen in this same transaction, so a failed campaign cannot consume it.
+      // The unique (tenant_id, idempotency_key) index serializes concurrent callers.
+      await tx.idempotencyRecord.deleteMany({
+        where: {
+          tenantId,
+          idempotencyKey,
+          expiresAt: { lte: new Date() },
+        },
+      });
+
+      // 3. Claim the unique tenant-scoped idempotency key inside the transaction.
       await tx.idempotencyRecord.create({
         data: {
           tenantId,
@@ -273,7 +301,7 @@ export async function scheduleEmailCampaign(params: {
         },
       });
 
-      // 3. Create EmailCampaign
+      // 4. Create EmailCampaign
       await tx.emailCampaign.create({
         data: {
           id: campaignId,
@@ -291,7 +319,7 @@ export async function scheduleEmailCampaign(params: {
         },
       });
 
-      // 4. Create one EmailMessage per unique normalized recipient
+      // 5. Create one EmailMessage per unique normalized recipient
       await tx.emailMessage.createMany({
         data: plannedEmails.map((item) => ({
           id: item.emailId,
@@ -310,7 +338,7 @@ export async function scheduleEmailCampaign(params: {
         })),
       });
 
-      // 5. Link pre-uploaded tenant attachments (if attachment UUIDs were provided)
+      // 6. Link pre-uploaded tenant attachments (if attachment UUIDs were provided)
       if (input.attachmentIds.length > 0) {
         const uniqueAttachmentIds = Array.from(new Set(input.attachmentIds));
         const existingAttachments = await tx.emailAttachment.findMany({
@@ -338,7 +366,7 @@ export async function scheduleEmailCampaign(params: {
         });
       }
 
-      // 6. Persist newly uploaded Cloudinary attachments linked to this campaign
+      // 7. Persist newly uploaded Cloudinary attachments linked to this campaign
       if (newlyUploadedCloudinaryAssets.length > 0) {
         await tx.emailAttachment.createMany({
           data: newlyUploadedCloudinaryAssets.map((asset) => ({
@@ -357,7 +385,7 @@ export async function scheduleEmailCampaign(params: {
         });
       }
 
-      // 7. Write transactional OutboxEvent in the SAME database transaction
+      // 8. Write transactional OutboxEvent in the SAME database transaction
       const outboxPayload: CampaignEmailsScheduledOutboxPayload = {
         campaignId,
         tenantId,
@@ -382,10 +410,10 @@ export async function scheduleEmailCampaign(params: {
         select: { id: true },
       });
 
-      // 8. Notify the Outbox Publisher on commit (PostgreSQL delivers NOTIFY only after COMMIT)
+      // 9. Notify the Outbox Publisher on commit (PostgreSQL delivers NOTIFY only after COMMIT)
       await tx.$executeRaw`SELECT pg_notify(${OUTBOX_NOTIFY_CHANNEL}, ${outboxEvent.id})`;
 
-      // 9. Emit transactional Elasticsearch indexing outbox events in chunks for newly scheduled emails
+      // 10. Emit transactional Elasticsearch indexing outbox events in chunks for newly scheduled emails
       const chunkSize = env.SEARCH_REINDEX_BATCH_SIZE;
       const scheduledEmailIds = plannedEmails.map((item) => item.emailId);
       for (let i = 0; i < scheduledEmailIds.length; i += chunkSize) {

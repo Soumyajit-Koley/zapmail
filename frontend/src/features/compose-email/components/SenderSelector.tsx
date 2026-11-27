@@ -5,7 +5,6 @@ import type { EmailSender } from '@/types/compose';
 
 export interface SenderSelectorProps {
   senders: readonly EmailSender[];
-  signedInEmail?: string;
   onAddSender?: () => void;
   selectedSenderId: string;
   isLoading: boolean;
@@ -16,7 +15,6 @@ export interface SenderSelectorProps {
 
 export function SenderSelector({
   senders,
-  signedInEmail,
   onAddSender,
   selectedSenderId,
   isLoading,
@@ -34,11 +32,6 @@ export function SenderSelector({
     senders.find((sender) => sender.id === selectedSenderId) ??
     senders[0] ??
     null;
-  const signedInSender = signedInEmail
-    ? senders.find(
-        (sender) => sender.email.toLowerCase() === signedInEmail.toLowerCase()
-      )
-    : undefined;
 
   useEffect(() => {
     if (!isOpen) return;
@@ -203,16 +196,6 @@ export function SenderSelector({
           ) : null}
         </div>
       </div>
-
-      {signedInEmail ? (
-        <p className="mt-1 pl-[84px] text-[11.5px] text-[var(--zm-text-muted)]">
-          {signedInSender
-            ? signedInSender.isDemo
-              ? `Signed in with Google: ${signedInEmail}. The demo sender cannot send mail.`
-              : `Signed in with Google: ${signedInEmail}. Outgoing mail uses the selected sender account.`
-            : `Signed in with Google: ${signedInEmail}. Add it as an SMTP sender to use it here.`}
-        </p>
-      ) : null}
 
       {onAddSender ? (
         <button

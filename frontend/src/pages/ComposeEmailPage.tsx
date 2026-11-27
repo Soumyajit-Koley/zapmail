@@ -63,10 +63,7 @@ export function ComposeEmailPage({
     setScheduledAt,
     dismissSubmissionError,
     submitEmail,
-  } = useComposeEmail({
-    isPreviewMode,
-    preferredSenderEmail: isPreviewMode ? undefined : user?.email,
-  });
+  } = useComposeEmail({ isPreviewMode });
 
   const handleBack = () => {
     if (window.history.length > 1) {
@@ -188,7 +185,6 @@ export function ComposeEmailPage({
         {/* From Sender Row */}
         <SenderSelector
           senders={senders}
-          signedInEmail={isPreviewMode ? undefined : user?.email}
           selectedSenderId={selectedSenderId}
           isLoading={isLoadingSenders}
           error={formErrors.senderId}

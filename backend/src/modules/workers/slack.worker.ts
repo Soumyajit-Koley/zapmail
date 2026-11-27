@@ -20,7 +20,15 @@ export async function processSlackNotificationJob(
   token?: string,
 ): Promise<SlackWebhookDeliveryResult> {
   try {
-    return await deliverSlackRateLimitNotification(job.data);
+    const result = await deliverSlackRateLimitNotification(job.data);
+    if (result.outcome === 'in_progress') {
+      if (!token) {
+        throw new Error('Cannot defer an in-progress Slack notification without a BullMQ lock token');
+      }
+      await job.moveToDelayed(Date.now() + Math.max(1_000, result.retryAfterMs ?? 1_000), token);
+      throw new DelayedError();
+    }
+    return result;
   } catch (error) {
     if (error instanceof SlackDeliveryError) {
       if (error.isRevokedOrExpired || error.isPermanentConfigError) {
@@ -36,6 +44,10 @@ export async function processSlackNotificationJob(
       if (error.isTransient) {
         throw error;
       }
+
+      // All non-transient delivery errors have already been durably marked
+      // FAILED/REVOKED. Do not waste BullMQ retries on a terminal notification.
+      throw new UnrecoverableError(error.message);
     }
 
     throw error;

@@ -142,9 +142,26 @@ export function buildElasticsearchEmailQuery(
     const range: { gte?: string; lte?: string } = {};
     if (query.dateFrom) range.gte = query.dateFrom.toISOString();
     if (query.dateTo) range.lte = query.dateTo.toISOString();
+    filter.push({ range: { [query.dateField]: range } });
+  }
+
+  const independentDateRanges: Array<{
+    field: 'scheduledAt' | 'sentAt' | 'createdAt';
+    from?: Date;
+    to?: Date;
+  }> = [
+    { field: 'scheduledAt', from: query.scheduledFrom, to: query.scheduledTo },
+    { field: 'sentAt', from: query.sentFrom, to: query.sentTo },
+    { field: 'createdAt', from: query.createdFrom, to: query.createdTo },
+  ];
+  for (const dateRange of independentDateRanges) {
+    if (!dateRange.from && !dateRange.to) continue;
     filter.push({
       range: {
-        [query.dateField]: range,
+        [dateRange.field]: {
+          ...(dateRange.from ? { gte: dateRange.from.toISOString() } : {}),
+          ...(dateRange.to ? { lte: dateRange.to.toISOString() } : {}),
+        },
       },
     });
   }
@@ -244,6 +261,31 @@ async function searchTenantEmailsInPostgresFallback(
     } else {
       andConditions.push({ scheduledAt: dateFilter });
     }
+  }
+
+  if (query.scheduledFrom || query.scheduledTo) {
+    andConditions.push({
+      scheduledAt: {
+        ...(query.scheduledFrom ? { gte: query.scheduledFrom } : {}),
+        ...(query.scheduledTo ? { lte: query.scheduledTo } : {}),
+      },
+    });
+  }
+  if (query.sentFrom || query.sentTo) {
+    andConditions.push({
+      sentAt: {
+        ...(query.sentFrom ? { gte: query.sentFrom } : {}),
+        ...(query.sentTo ? { lte: query.sentTo } : {}),
+      },
+    });
+  }
+  if (query.createdFrom || query.createdTo) {
+    andConditions.push({
+      createdAt: {
+        ...(query.createdFrom ? { gte: query.createdFrom } : {}),
+        ...(query.createdTo ? { lte: query.createdTo } : {}),
+      },
+    });
   }
 
   const where: Prisma.EmailMessageWhereInput = { AND: andConditions };

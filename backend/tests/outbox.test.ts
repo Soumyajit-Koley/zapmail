@@ -20,12 +20,14 @@ const mockOutboxUpdate = vi.fn();
 const mockOutboxCreate = vi.fn();
 const mockEmailUpdateMany = vi.fn();
 const mockExecuteRaw = vi.fn();
+const mockPrismaExecuteRaw = vi.fn();
 
 vi.mock('../src/database', () => ({
   prisma: {
     outboxEvent: {
       update: (...args: unknown[]) => mockOutboxUpdate(...args),
     },
+    $executeRaw: (...args: unknown[]) => mockPrismaExecuteRaw(...args),
   },
   withTransaction: vi.fn(async (cb: (tx: unknown) => Promise<unknown>) =>
     cb({
@@ -37,7 +39,10 @@ vi.mock('../src/database', () => ({
 }));
 
 import { OUTBOX_EVENT_TYPES } from '../src/modules/outbox/outbox.constants';
-import { processClaimedOutboxEvent } from '../src/modules/outbox/outbox.publisher';
+import {
+  processClaimedOutboxEvent,
+  requeuePreviouslyFailedTransientEvents,
+} from '../src/modules/outbox/outbox.publisher';
 
 describe('Transactional Outbox Publisher', () => {
   const baseRow = {
@@ -67,6 +72,7 @@ describe('Transactional Outbox Publisher', () => {
     mockEmailUpdateMany.mockResolvedValue({ count: 1 });
     mockOutboxCreate.mockResolvedValue({ id: 'outbox-es-sync-1' });
     mockExecuteRaw.mockResolvedValue(1);
+    mockPrismaExecuteRaw.mockResolvedValue(0);
   });
 
   it('publishes minimal delayed jobs to BullMQ and marks outbox PUBLISHED + emails QUEUED', async () => {
@@ -122,6 +128,7 @@ describe('Transactional Outbox Publisher', () => {
         limitType: 'SENDER_HOURLY_LIMIT',
         currentCount: 200,
         limitValue: 200,
+        pendingEmailCount: 37,
         windowStart: '2026-12-01T10:00:00.000Z',
         windowEnd: '2026-12-01T11:00:00.000Z',
         deferredUntil: '2026-12-01T11:00:00.050Z',
@@ -130,7 +137,9 @@ describe('Transactional Outbox Publisher', () => {
 
     await processClaimedOutboxEvent(slackOutboxRow);
 
-    expect(mockEnqueueSlackNotificationJob).toHaveBeenCalledWith(slackOutboxRow.payload);
+    expect(mockEnqueueSlackNotificationJob).toHaveBeenCalledWith(
+      expect.objectContaining({ ...slackOutboxRow.payload, pendingEmailCount: 37 }),
+    );
     expect(mockOutboxUpdate).toHaveBeenCalledWith(
       expect.objectContaining({
         where: { id: slackOutboxRow.id },
@@ -160,7 +169,7 @@ describe('Transactional Outbox Publisher', () => {
 
     expect(mockEnqueueSearchIndexSyncJob).toHaveBeenCalledWith(
       esOutboxRow.id,
-      esOutboxRow.payload,
+      { ...esOutboxRow.payload, outboxEventId: esOutboxRow.id },
     );
     expect(mockOutboxUpdate).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -187,4 +196,63 @@ describe('Transactional Outbox Publisher', () => {
       }),
     );
   });
+
+  it('keeps transient Redis publishing failures retryable beyond maxAttempts', async () => {
+    mockEnqueueEmailJobsBulk.mockRejectedValueOnce(
+      Object.assign(new Error('Redis ECONNREFUSED'), { code: 'ECONNREFUSED' }),
+    );
+
+    await processClaimedOutboxEvent({ ...baseRow, attempts: 9, max_attempts: 10 });
+
+    expect(mockOutboxUpdate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: baseRow.id },
+        data: expect.objectContaining({
+          status: OutboxEventStatus.PENDING,
+          attempts: 10,
+          lastError: 'Redis ECONNREFUSED',
+        }),
+      }),
+    );
+  });
+
+  it('keeps the same outbox event retryable through Redis outage and publishes it after recovery', async () => {
+    mockEnqueueEmailJobsBulk
+      .mockRejectedValueOnce(new Error('Redis ECONNREFUSED'))
+      .mockResolvedValueOnce(undefined);
+
+    await processClaimedOutboxEvent({ ...baseRow, attempts: 9, max_attempts: 10 });
+
+    expect(mockOutboxUpdate).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        where: { id: baseRow.id },
+        data: expect.objectContaining({
+          status: OutboxEventStatus.PENDING,
+          attempts: 10,
+          lastError: 'Redis ECONNREFUSED',
+        }),
+      }),
+    );
+
+    await processClaimedOutboxEvent({ ...baseRow, attempts: 10, max_attempts: 10 });
+
+    expect(mockEnqueueEmailJobsBulk).toHaveBeenCalledTimes(2);
+    const firstPublishedEntries = mockEnqueueEmailJobsBulk.mock.calls[0]?.[0];
+    const retriedEntries = mockEnqueueEmailJobsBulk.mock.calls[1]?.[0];
+    expect(retriedEntries).toEqual(firstPublishedEntries);
+    expect(mockOutboxUpdate).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        where: { id: baseRow.id },
+        data: expect.objectContaining({ status: OutboxEventStatus.PUBLISHED }),
+      }),
+    );
+  });
+
+  it('requeues legacy FAILED outbox events whose last error indicates transient infrastructure failure', async () => {
+    mockPrismaExecuteRaw.mockResolvedValueOnce(2);
+
+    await expect(requeuePreviouslyFailedTransientEvents()).resolves.toBe(2);
+    expect(mockPrismaExecuteRaw).toHaveBeenCalledTimes(1);
+  });
+
 });

@@ -6,6 +6,42 @@ import { prisma } from '../../database';
 import { EMAIL_INDEX_DEFINITION } from './emailIndex.mapping';
 import type { IndexedEmailDocument } from './search.types';
 
+export interface ElasticsearchBulkIndexFailure {
+  id?: string;
+  status?: number;
+  reason?: string;
+}
+
+/**
+ * A per-document Elasticsearch bulk failure must fail the BullMQ job.
+ * Successful documents can safely be indexed again because _id and the
+ * external PostgreSQL esVersion make the operation idempotent.
+ */
+export class ElasticsearchBulkIndexError extends Error {
+  public readonly failures: ElasticsearchBulkIndexFailure[];
+  public readonly retryable: boolean;
+
+  constructor(failures: ElasticsearchBulkIndexFailure[]) {
+    const summary = failures
+      .slice(0, 5)
+      .map((failure) => `${failure.id ?? 'unknown'}:${failure.status ?? '?'} ${failure.reason ?? ''}`)
+      .join('; ');
+    super(`Elasticsearch bulk indexing failed for ${failures.length} document(s): ${summary}`);
+    this.name = 'ElasticsearchBulkIndexError';
+    this.failures = failures;
+    // Retry the batch when at least one document has a transient failure.
+    // Successful writes are idempotent (stable _id + external_gte version), and
+    // permanently failing documents will be isolated on a later retry.
+    // If every failure is permanent (typically mapping/auth 4xx), stop retrying.
+    this.retryable = failures.some((failure) =>
+      failure.status === undefined ||
+      failure.status === 408 ||
+      failure.status === 429 ||
+      (failure.status !== undefined && failure.status >= 500),
+    );
+  }
+}
+
 let indexVerified = false;
 let ensureIndexPromise: Promise<void> | null = null;
 
@@ -156,7 +192,10 @@ export async function syncEmailsToElasticsearch(
 
   for (const item of bulkResponse.items) {
     const op = item.index;
-    if (!op) continue;
+    if (!op) {
+      hardErrors.push({ reason: 'Elasticsearch bulk response omitted an index operation' });
+      continue;
+    }
 
     if (!op.error) {
       indexedCount += 1;
@@ -172,6 +211,26 @@ export async function syncEmailsToElasticsearch(
             : String(op.error)) ?? undefined,
       });
     }
+  }
+
+  if (bulkResponse.items.length !== rows.length) {
+    hardErrors.push({
+      reason: `Elasticsearch returned ${bulkResponse.items.length} item results for ${rows.length} documents`,
+    });
+  }
+
+  if (hardErrors.length > 0) {
+    logger.error(
+      {
+        tenantId: params.tenantId,
+        index: indexName,
+        indexedCount,
+        skippedVersionConflicts,
+        failures: hardErrors.slice(0, 20),
+      },
+      'Elasticsearch bulk indexing returned document failures',
+    );
+    throw new ElasticsearchBulkIndexError(hardErrors);
   }
 
   return {
@@ -261,23 +320,37 @@ export async function reindexEmailsFromPostgres(
 
     const bulkResponse = await client.bulk({ operations, refresh: false });
 
-    const hardErrors: string[] = [];
+    const hardErrors: ElasticsearchBulkIndexFailure[] = [];
     for (const item of bulkResponse.items) {
       const op = item.index;
-      if (!op) continue;
+      if (!op) {
+        hardErrors.push({ reason: 'Elasticsearch bulk response omitted an index operation' });
+        continue;
+      }
       if (!op.error) {
         totalIndexed += 1;
       } else if (op.status === 409) {
         totalSkippedVersionConflicts += 1;
       } else {
-        hardErrors.push(`${op._id ?? 'unknown'}:${op.status ?? '?'}`);
+        hardErrors.push({
+          id: op._id ?? undefined,
+          status: op.status,
+          reason:
+            (typeof op.error === 'object' && op.error !== null
+              ? op.error.reason
+              : String(op.error)) ?? undefined,
+        });
       }
     }
 
+    if (bulkResponse.items.length !== rows.length) {
+      hardErrors.push({
+        reason: `Elasticsearch returned ${bulkResponse.items.length} item results for ${rows.length} documents`,
+      });
+    }
+
     if (hardErrors.length > 0) {
-      throw new Error(
-        `Reindex batch failed for ${hardErrors.length} docs: ${hardErrors.slice(0, 5).join(', ')}`,
-      );
+      throw new ElasticsearchBulkIndexError(hardErrors);
     }
 
     batches += 1;
