@@ -46,7 +46,10 @@ export function App() {
             path="/dashboard/compose"
             element={
               <ProtectedRoute>
-                <ComposeEmailPage fallbackBackPath="/dashboard/scheduled" />
+                <ComposeEmailPage
+                  fallbackBackPath="/dashboard/scheduled"
+                  sentPath="/dashboard/sent"
+                />
               </ProtectedRoute>
             }
           />
@@ -85,6 +88,7 @@ export function App() {
                 element={
                   <ComposeEmailPage
                     fallbackBackPath="/dev/dashboard-preview/scheduled"
+                    sentPath="/dev/dashboard-preview/sent"
                     isPreviewMode
                   />
                 }

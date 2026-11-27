@@ -19,11 +19,13 @@ import {
 
 export interface ComposeEmailPageProps {
   fallbackBackPath: string;
+  sentPath: string;
   isPreviewMode?: boolean;
 }
 
 export function ComposeEmailPage({
   fallbackBackPath,
+  sentPath,
   isPreviewMode = false,
 }: ComposeEmailPageProps) {
   const navigate = useNavigate();
@@ -76,7 +78,7 @@ export function ComposeEmailPage({
   const handleSubmit = async () => {
     const ok = await submitEmail();
     if (ok) {
-      navigate(fallbackBackPath, { replace: true });
+      navigate(scheduledAt ? fallbackBackPath : sentPath, { replace: true });
     }
   };
 

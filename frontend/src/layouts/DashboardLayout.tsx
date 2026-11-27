@@ -79,6 +79,29 @@ export function DashboardLayout({
     return () => controller.abort();
   }, [isPreviewMode, location.pathname, refreshTrigger, setCounts]);
 
+  useEffect(() => {
+    if (
+      isPreviewMode ||
+      (location.pathname !== `${basePath}/scheduled` &&
+        location.pathname !== `${basePath}/sent`)
+    ) {
+      return;
+    }
+
+    const refreshVisibleMailbox = () => {
+      if (document.visibilityState === 'visible') {
+        setRefreshTrigger((prev) => prev + 1);
+      }
+    };
+    const intervalId = window.setInterval(refreshVisibleMailbox, 15_000);
+    document.addEventListener('visibilitychange', refreshVisibleMailbox);
+
+    return () => {
+      window.clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', refreshVisibleMailbox);
+    };
+  }, [basePath, isPreviewMode, location.pathname]);
+
   const mergedCounts = useMemo<DashboardCounts>(
     () => ({
       ...counts,
